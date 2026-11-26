@@ -86,6 +86,7 @@
 
 /* gpufreq_v2.h: enum gpuppm_limiter / return index sentinels */
 #define LIMIT_THERMAL_EB		5
+#define LIMIT_NUM		14
 #define GPUPPM_DEFAULT_IDX		(-1)
 #define GPUPPM_KEEP_IDX			(-3)
 #define GF_REG_LEAKAGE_HT_GPU		0x00A0 /* Unknown */
@@ -284,6 +285,9 @@ struct mtk_mfg {
 	struct mtk_mfg_mbox *gf_mbox;
 	struct mtk_mfg_mbox *slp_mbox;
 	const struct mtk_mfg_variant *variant;
+	struct mutex opp_lock;
+	int requested_opp;
+	int opp_error;
 	/* Serialises synchronous gpufreq IPI transactions. */
 	struct mutex ipi_lock;
 };
@@ -295,6 +299,8 @@ struct mtk_mfg_variant {
 	unsigned int num_regulators;
 	/** @turbo_below: opp indices below this value are considered turbo */
 	unsigned int turbo_below;
+	/** @stack_dvfs: use the shader stack table and clock for devfreq */
+	bool stack_dvfs;
 	int (*init)(struct mtk_mfg *mfg);
 };
 
@@ -325,8 +331,9 @@ static unsigned long mtk_mfg_recalc_rate_stack(struct clk_hw *hw,
 					       unsigned long parent_rate)
 {
 	struct mtk_mfg *mfg = container_of(hw, struct mtk_mfg, clk_stack_hw);
+	u32 reg = mfg->variant->stack_dvfs ? GF_REG_FREQ_CUR_STK : GF_REG_FREQ_OUT_STK;
 
-	return readl(mfg->shared_mem + GF_REG_FREQ_OUT_STK) * HZ_PER_KHZ;
+	return readl(mfg->shared_mem + reg) * HZ_PER_KHZ;
 }
 
 static const struct clk_ops mtk_mfg_clk_gpu_ops = {
@@ -434,11 +441,10 @@ static int mtk_mfg_eb_off(struct mtk_mfg *mfg)
 /**
  * mtk_mfg_send_ipi - synchronously send an IPI message on the gpufreq channel
  * @mfg: pointer to this driver instance's private &struct mtk_mfg
- * @msg: pointer to a message to send; will have magic filled and response assigned
+ * @msg: pointer to a message to send; will have magic filled
  *
- * Send an IPI message on the gpufreq channel, and wait for a response. Once a
- * response is received, assign a pointer to the response buffer (valid until
- * next response is received) to @msg.
+ * Send an IPI message on the gpufreq channel and check the firmware response
+ * before releasing the transaction lock.
  *
  * Returns 0 on success, negative errno on failure.
  */
@@ -517,13 +523,6 @@ static int mtk_mfg_power_control(struct mtk_mfg *mfg, bool enabled)
 	return mtk_mfg_send_ipi(mfg, &msg);
 }
 
-/*
- * The GPU and stack OPP tables use different index layouts: the GPU table
- * lists 1430MHz 24 times (indices 7..30), while the stack table steps down
- * 26MHz per entry.  Sending the GPU index as the stack index therefore
- * underclocks the L2 whenever the GPU is below 1430MHz (e.g. GPU 1404 ->
- * stack 806).  Pick the fastest stack OPP that does not exceed the GPU one.
- */
 static unsigned int mtk_mfg_stack_idx_for_gpu(struct mtk_mfg *mfg,
 					      unsigned int gpu_idx)
 {
@@ -548,25 +547,50 @@ static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
 	unsigned int stack_idx;
 	int ret;
 
-	if (opp_idx >= mfg->num_gpu_opps)
+	if (opp_idx >= mfg->num_gpu_opps ||
+	    (mfg->variant->stack_dvfs && opp_idx >= mfg->num_stack_opps))
 		return -EINVAL;
 
-	stack_idx = mtk_mfg_stack_idx_for_gpu(mfg, opp_idx);
+	if (mfg->variant->stack_dvfs) {
+		/* Each firmware level describes a GPU/stack pair. */
+		stack_idx = opp_idx;
+		msg.cmd = CMD_DUAL_COMMIT;
+		msg.u.dual_commit.gpu_oppidx = opp_idx;
+		msg.u.dual_commit.stack_oppidx = opp_idx;
+	} else {
+		stack_idx = mtk_mfg_stack_idx_for_gpu(mfg, opp_idx);
+		msg.cmd = CMD_FIX_DUAL_TARGET_OPPIDX;
+		msg.u.dual_commit.gpu_oppidx = opp_idx;
+		msg.u.dual_commit.stack_oppidx = stack_idx;
+	}
 
-	msg.cmd = CMD_FIX_DUAL_TARGET_OPPIDX;
-	msg.u.dual_commit.gpu_oppidx = opp_idx;
-	msg.u.dual_commit.stack_oppidx = stack_idx;
-
+	mutex_lock(&mfg->opp_lock);
 	ret = mtk_mfg_send_ipi(mfg, &msg);
+	mfg->requested_opp = opp_idx;
+	mfg->opp_error = ret;
+	mutex_unlock(&mfg->opp_lock);
 	if (ret) {
 		dev_err(&mfg->pdev->dev, "Failed to set OPP %u: %pe\n",
 			opp_idx, ERR_PTR(ret));
 		return ret;
 	}
-	dev_info(&mfg->pdev->dev, "set_oppidx OK: opp=%u (num_gpu_opps=%u)\n",
-		 opp_idx, mfg->num_gpu_opps);
+	dev_dbg(&mfg->pdev->dev, "requested OPP %u: GPU=%lu stack=%lu Hz\n",
+		opp_idx, mfg->gpu_opps[opp_idx].freq,
+		mfg->num_stack_opps ? mfg->stack_opps[stack_idx].freq : 0);
 
 	return 0;
+}
+
+static int mtk_mfg_release_fixed_opp(struct mtk_mfg *mfg)
+{
+	struct mtk_mfg_ipi_msg msg = {};
+
+	/* Release any debug lock left by the bootloader before normal commits. */
+	msg.cmd = CMD_FIX_DUAL_TARGET_OPPIDX;
+	msg.u.dual_commit.gpu_oppidx = GPUPPM_DEFAULT_IDX;
+	msg.u.dual_commit.stack_oppidx = GPUPPM_DEFAULT_IDX;
+
+	return mtk_mfg_send_ipi(mfg, &msg);
 }
 
 static int mtk_mfg_set_limit(struct mtk_mfg *mfg, u32 limiter, s32 ceiling,
@@ -582,12 +606,7 @@ static int mtk_mfg_set_limit(struct mtk_mfg *mfg, u32 limiter, s32 ceiling,
 	return mtk_mfg_send_ipi(mfg, &msg);
 }
 
-/*
- * The GPUEB powers up with THERMAL_EB limited to OPP 7 (1430MHz), which caps
- * every turbo OPP (0..6: 1508/1612MHz) even though the OPP table accepts them.
- * The AP is expected to own this ceiling; release it so the GPU can reach its
- * rated turbo points.  Thermal policy is applied separately by the AP.
- */
+/* Debug request only: firmware can reapply its thermal ceiling asynchronously. */
 static int mtk_mfg_clear_thermal_eb(struct mtk_mfg *mfg)
 {
 	int ret = mtk_mfg_set_limit(mfg, LIMIT_THERMAL_EB,
@@ -605,12 +624,29 @@ static ssize_t gpu_limit_show(struct device *dev,
 			      struct device_attribute *attr, char *buf)
 {
 	struct mtk_mfg *mfg = dev_get_drvdata(dev);
+	ssize_t ret;
 
-	return sysfs_emit(buf, "ceiling=%d limiter=%d opp=%u freq_out=%u\n",
+	mutex_lock(&mfg->opp_lock);
+	ret = sysfs_emit(buf,
+			  "ceiling=%d limiter=%d opp=%u freq_out=%u "
+			  "floor=%d floor_limiter=%d stack_opp=%u "
+			  "gpu_freq=%u stack_freq=%u stack_freq_out=%u "
+			  "requested_opp=%d commit_error=%d dvfs_domain=%s\n",
 			  (s32)readl(mfg->shared_mem + GF_REG_CUR_CEILING),
 			  (s32)readl(mfg->shared_mem + GF_REG_CUR_C_LIMITER),
 			  readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX),
-			  readl(mfg->shared_mem + GF_REG_FREQ_OUT_GPU));
+			  readl(mfg->shared_mem + GF_REG_FREQ_OUT_GPU),
+			  (s32)readl(mfg->shared_mem + GF_REG_OPP_CUR_FLOOR),
+			  (s32)readl(mfg->shared_mem + GF_REG_OPP_CUR_LIMITER_FLOOR),
+			  readl(mfg->shared_mem + GF_REG_STK_OPP_IDX),
+			  readl(mfg->shared_mem + GF_REG_FREQ_CUR_GPU),
+			  readl(mfg->shared_mem + GF_REG_FREQ_CUR_STK),
+			  readl(mfg->shared_mem + GF_REG_FREQ_OUT_STK),
+			  mfg->requested_opp, mfg->opp_error,
+			  mfg->variant->stack_dvfs ? "stack" : "gpu");
+	mutex_unlock(&mfg->opp_lock);
+
+	return ret;
 }
 
 static ssize_t gpu_limit_store(struct device *dev,
@@ -618,31 +654,42 @@ static ssize_t gpu_limit_store(struct device *dev,
 			       const char *buf, size_t count)
 {
 	struct mtk_mfg *mfg = dev_get_drvdata(dev);
-	unsigned int lim, ce, fe;
+	unsigned int lim;
+	int ce, fe, ret;
 	char cmd[16];
 
 	if (sscanf(buf, "%15s", cmd) != 1)
 		return -EINVAL;
 
-	if (!strcmp(cmd, "clear")) {
-		mtk_mfg_clear_thermal_eb(mfg);
-	} else if (!strcmp(cmd, "off")) {
+	if (sysfs_streq(buf, "clear")) {
+		ret = mtk_mfg_clear_thermal_eb(mfg);
+	} else if (sysfs_streq(buf, "off")) {
 		struct mtk_mfg_ipi_msg msg = {};
 
 		msg.cmd = CMD_SWITCH_LIMIT;
 		msg.u.set_limit.limiter = LIMIT_THERMAL_EB;
 		msg.u.set_limit.ceiling_info = 0;
 		msg.u.set_limit.floor_info = 1;
-		mtk_mfg_send_ipi(mfg, &msg);
-	} else if (sscanf(buf, "set %u %u %u", &lim, &ce, &fe) == 3) {
-		mtk_mfg_set_limit(mfg, lim, ce, fe);
+		ret = mtk_mfg_send_ipi(mfg, &msg);
+	} else if (sscanf(buf, "set %u %d %d", &lim, &ce, &fe) == 3) {
+		if (lim >= LIMIT_NUM)
+			return -EINVAL;
+		ret = mtk_mfg_set_limit(mfg, lim, ce, fe);
 	} else {
 		return -EINVAL;
 	}
 
-	return count;
+	return ret ? ret : count;
 }
 static DEVICE_ATTR_RW(gpu_limit);
+
+static struct attribute *mtk_mfg_attrs[] = {
+	&dev_attr_gpu_limit.attr,
+	NULL,
+};
+static const struct attribute_group mtk_mfg_group = {
+	.attrs = mtk_mfg_attrs,
+};
 
 static int mtk_mfg_read_opp_tables(struct mtk_mfg *mfg)
 {
@@ -664,6 +711,8 @@ static int mtk_mfg_read_opp_tables(struct mtk_mfg *mfg)
 			mfg->num_stack_opps, MAX_OPP_NUM);
 		return -EINVAL;
 	}
+	if (mfg->variant->stack_dvfs && mfg->num_stack_opps != mfg->num_gpu_opps)
+		return dev_err_probe(dev, -EINVAL, "GPU/stack OPP pair counts differ\n");
 
 	mfg->gpu_opps = devm_kcalloc(dev, mfg->num_gpu_opps,
 				     sizeof(struct dev_pm_opp_data), GFP_KERNEL);
@@ -752,6 +801,16 @@ static const struct mtk_mfg_variant mtk_mfg_mt8196_variant = {
 	.init = mtk_mfg_mt8196_init,
 };
 
+static const struct mtk_mfg_variant mtk_mfg_mt6991_variant = {
+	.clk_names = mtk_mfg_mt8196_clk_names,
+	.num_clks = ARRAY_SIZE(mtk_mfg_mt8196_clk_names),
+	.regulator_names = mtk_mfg_mt8196_regulators,
+	.num_regulators = ARRAY_SIZE(mtk_mfg_mt8196_regulators),
+	.turbo_below = 7,
+	.stack_dvfs = true,
+	.init = mtk_mfg_mt8196_init,
+};
+
 static void mtk_mfg_mbox_rx_callback(struct mbox_client *cl, void *mssg)
 {
 	struct mtk_mfg_mbox *mb = container_of(cl, struct mtk_mfg_mbox, cl);
@@ -771,12 +830,10 @@ static int mtk_mfg_attach_dev(struct generic_pm_domain *pd, struct device *dev)
 	int i, ret;
 
 	for (i = mfg->num_gpu_opps - 1; i >= 0; i--) {
-		/*
-		 * Adding the lower of the two OPPs avoids gaps of indices in
-		 * situations where the GPU OPPs are duplicated a couple of
-		 * times when only the Stack OPP is being lowered at that index.
-		 */
-		if (i >= mfg->num_stack_opps || go[i].freq < so[i].freq)
+		/* MT6991 devfreq uses the stack table and the named stacks clock. */
+		if (mfg->variant->stack_dvfs)
+			o = &so[i];
+		else if (i >= mfg->num_stack_opps || go[i].freq < so[i].freq)
 			o = &go[i];
 		else
 			o = &so[i];
@@ -872,10 +929,10 @@ static int mtk_mfg_power_on(struct generic_pm_domain *pd)
 		ret = mtk_mfg_set_oppidx(mfg, pd->performance_state);
 		if (ret)
 			dev_warn(&mfg->pdev->dev, "Failed to set oppidx in %s\n", __func__);
-	}
 
-	if (mfg->gpu_opps)
-		mtk_mfg_clear_thermal_eb(mfg);
+		if (!mfg->variant->stack_dvfs)
+			mtk_mfg_clear_thermal_eb(mfg);
+	}
 
 	return 0;
 
@@ -1067,6 +1124,8 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 	mfg->pdev = pdev;
 	mfg->variant = data;
 	mutex_init(&mfg->ipi_lock);
+	mutex_init(&mfg->opp_lock);
+	mfg->requested_opp = -1;
 
 	dev_set_drvdata(dev, mfg);
 
@@ -1161,16 +1220,25 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 		goto err_power_off;
 	}
 
-	mtk_mfg_clear_thermal_eb(mfg);
-	ret = device_create_file(dev, &dev_attr_gpu_limit);
-	if (ret)
-		dev_warn(dev, "Failed to create gpu_limit attribute\n");
+	if (mfg->variant->stack_dvfs) {
+		ret = mtk_mfg_release_fixed_opp(mfg);
+		if (ret) {
+			dev_err_probe(dev, ret, "Couldn't release fixed GPU/stack OPP\n");
+			goto err_power_off;
+		}
+	} else {
+		mtk_mfg_clear_thermal_eb(mfg);
+	}
 
 	ret = mtk_mfg_init_clk_provider(mfg);
 	if (ret)
 		goto err_power_off;
 
 	ret = mtk_mfg_init_nvmem_provider(mfg);
+	if (ret)
+		goto err_power_off;
+
+	ret = devm_device_add_group(dev, &mtk_mfg_group);
 	if (ret)
 		goto err_power_off;
 
@@ -1196,6 +1264,7 @@ err_remove_genpd:
 }
 
 static const struct of_device_id mtk_mfg_of_match[] = {
+	{ .compatible = "mediatek,mt6991-gpufreq", .data = &mtk_mfg_mt6991_variant },
 	{ .compatible = "mediatek,mt8196-gpufreq", .data = &mtk_mfg_mt8196_variant },
 	{}
 };

@@ -41,6 +41,9 @@ struct panthor_soc_data {
 	/** @asn_hash_enable: True if GPU_L2_CONFIG_ASN_HASH_ENABLE must be set. */
 	bool asn_hash_enable;
 
+	/** @devfreq_uses_stack: Use the shader-stack clock as the devfreq rate. */
+	bool devfreq_uses_stack;
+
 	/** @asn_hash: ASN_HASH values when asn_hash_enable is true. */
 	u32 asn_hash[3];
 };

@@ -961,7 +961,7 @@
 	 * to manage GPU power, clocks and OPP tables.
 	 */
 	mfg_pd: power-controller@4b09fd00 {
-		compatible = "mediatek,mt8196-gpufreq";
+		compatible = "mediatek,mt6991-gpufreq";
 		reg = <0x0 0x4b09fd00 0x0 0x80>,
 		      <0x0 0x4b800000 0x0 0x1000>,
 		      <0x0 0x4b860128 0x0 0x04>;
@@ -999,13 +999,14 @@
 	 *   SPI 606 = JOB,  SPI 605 = MMU,  SPI 604 = GPU
 	 */
 	gpu: gpu@48000000 {
-		compatible = "mediatek,mt8196-mali", "arm,mali-valhall-csf";
+		compatible = "mediatek,mt6991-mali", "arm,mali-valhall-csf";
 		reg = <0x0 0x48000000 0x0 0x480000>;
 		interrupts = <GIC_SPI 606 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 605 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 604 IRQ_TYPE_LEVEL_HIGH 0>;
 		interrupt-names = "job", "mmu", "gpu";
-		clocks = <&mfg_pd 0>;
+		clocks = <&mfg_pd 0>, <&mfg_pd 1>;
+		clock-names = "core", "stacks";
 		power-domains = <&mfg_pd>;
 		status = "okay";
 	};

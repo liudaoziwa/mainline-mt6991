@@ -19,6 +19,7 @@ properties:
 
   compatible:
     enum:
+      - mediatek,mt6991-gpufreq
       - mediatek,mt8196-gpufreq
 
   reg:

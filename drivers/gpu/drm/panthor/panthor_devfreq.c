@@ -60,6 +60,14 @@ static void panthor_devfreq_update_utilization(struct panthor_devfreq *pdevfreq)
 	pdevfreq->time_last_update = now;
 }
 
+static unsigned long panthor_devfreq_get_rate(struct panthor_device *ptdev)
+{
+	if (ptdev->soc_data && ptdev->soc_data->devfreq_uses_stack && ptdev->clks.stacks)
+		return clk_get_rate(ptdev->clks.stacks);
+
+	return clk_get_rate(ptdev->clks.core);
+}
+
 static int panthor_devfreq_target(struct device *dev, unsigned long *freq,
 				  u32 flags)
 {
@@ -90,7 +98,7 @@ static int panthor_devfreq_get_dev_status(struct device *dev,
 	struct panthor_devfreq *pdevfreq = ptdev->devfreq;
 	unsigned long irqflags;
 
-	status->current_frequency = clk_get_rate(ptdev->clks.core);
+	status->current_frequency = panthor_devfreq_get_rate(ptdev);
 
 	spin_lock_irqsave(&pdevfreq->lock, irqflags);
 
@@ -117,7 +125,7 @@ static int panthor_devfreq_get_cur_freq(struct device *dev, unsigned long *freq)
 {
 	struct panthor_device *ptdev = dev_get_drvdata(dev);
 
-	*freq = clk_get_rate(ptdev->clks.core);
+	*freq = panthor_devfreq_get_rate(ptdev);
 
 	return 0;
 }
@@ -186,7 +194,7 @@ int panthor_devfreq_init(struct panthor_device *ptdev)
 
 	panthor_devfreq_reset(pdevfreq);
 
-	cur_freq = clk_get_rate(ptdev->clks.core);
+	cur_freq = panthor_devfreq_get_rate(ptdev);
 
 	/* Regulator coupling only takes care of synchronizing/balancing voltage
 	 * updates, but the coupled regulator needs to be enabled manually.
