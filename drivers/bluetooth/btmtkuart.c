@@ -72,6 +72,9 @@ struct btmtkuart_dev {
 	speed_t	curr_speed;
 
 	struct work_struct tx_work;
+	struct work_struct dynamic_work;
+	struct sk_buff_head dynamicq;
+	struct mutex wmt_lock;
 	unsigned long tx_state;
 	struct sk_buff_head txq;
 
@@ -81,6 +84,10 @@ struct btmtkuart_dev {
 	u8	stp_pad[6];
 	u8	stp_cursor;
 	u16	stp_dlen;
+	u8	rom_rx_sample[16];
+	u8	rom_rx_sample_len;
+	bool rom_query_active;
+	u8 wmt_expected_op;
 
 	const struct btmtkuart_data *data;
 	struct hci_uart hu;
@@ -100,11 +107,14 @@ static int mtk_hci_wmt_sync(struct hci_dev *hdev,
 	struct btmtk_hci_wmt_evt *wmt_evt;
 	struct btmtk_hci_wmt_cmd *wc;
 	struct btmtk_wmt_hdr *hdr;
+	bool patch_acl = (bdev->data->flags & BTMTKUART_FLAG_CONNAC3) &&
+		wmt_params->op == BTMTK_WMT_PATCH_DWNLD && wmt_params->flag;
 	int err;
 
+	mutex_lock(&bdev->wmt_lock);
 	/* Send the WMT command and wait until the WMT event returns */
 	hlen = sizeof(*hdr) + wmt_params->dlen;
-	if (hlen > 255) {
+	if (hlen > (patch_acl ? 1983 : 255)) {
 		err = -EINVAL;
 		goto err_free_skb;
 	}
@@ -122,9 +132,41 @@ static int mtk_hci_wmt_sync(struct hci_dev *hdev,
 	hdr->flag = wmt_params->flag;
 	memcpy(wc->data, wmt_params->data, wmt_params->dlen);
 
+	bdev->wmt_expected_op = wmt_params->op;
 	set_bit(BTMTKUART_TX_WAIT_VND_EVT, &bdev->tx_state);
 
-	err = __hci_cmd_send(hdev, 0xfc6f, hlen, wc);
+	if ((bdev->data->flags & BTMTKUART_FLAG_CONNAC3) &&
+	    wmt_params->op == BTMTK_WMT_WAKEUP) {
+		u8 wakeup = 0xff;
+
+		err = serdev_device_write_buf(bdev->serdev, &wakeup, 1);
+		if (err == 1) {
+			hdev->stat.byte_tx++;
+			err = 0;
+		} else if (err >= 0) {
+			err = -EIO;
+		}
+	} else if (patch_acl) {
+		struct sk_buff *skb;
+
+		/* CONNAC3 ROM accepts patch data over HCI ACL, while the
+		 * section negotiation above remains an HCI command.
+		 */
+		skb = bt_skb_alloc(HCI_ACL_HDR_SIZE + hlen, GFP_KERNEL);
+		if (!skb) {
+			err = -ENOMEM;
+		} else {
+			put_unaligned_le16(0xfc6f, skb_put(skb, 2));
+			put_unaligned_le16(hlen, skb_put(skb, 2));
+			skb_put_data(skb, wc, hlen);
+			hci_skb_pkt_type(skb) = HCI_ACLDATA_PKT;
+			err = hdev->send(hdev, skb);
+			if (err < 0)
+				kfree_skb(skb);
+		}
+	} else {
+		err = __hci_cmd_send(hdev, 0xfc6f, hlen, wc);
+	}
 	if (err < 0) {
 		clear_bit(BTMTKUART_TX_WAIT_VND_EVT, &bdev->tx_state);
 		goto err_free_wc;
@@ -148,7 +190,9 @@ static int mtk_hci_wmt_sync(struct hci_dev *hdev,
 	}
 
 	if (err) {
-		bt_dev_err(hdev, "Execution of wmt command timed out");
+		bt_dev_err(hdev, "WMT timeout op=%02x flag=%02x dlen=%u acl=%u",
+			   wmt_params->op, wmt_params->flag,
+			   wmt_params->dlen, patch_acl);
 		clear_bit(BTMTKUART_TX_WAIT_VND_EVT, &bdev->tx_state);
 		err = -ETIMEDOUT;
 		goto err_free_wc;
@@ -171,6 +215,14 @@ static int mtk_hci_wmt_sync(struct hci_dev *hdev,
 	}
 
 	switch (wmt_evt->whdr.op) {
+	case BTMTK_WMT_PATCH_DWNLD:
+		if (wmt_evt->whdr.flag == 2)
+			status = BTMTK_WMT_PATCH_DONE;
+		else if (wmt_evt->whdr.flag == 1)
+			status = BTMTK_WMT_PATCH_PROGRESS;
+		else
+			status = BTMTK_WMT_PATCH_UNDONE;
+		break;
 	case BTMTK_WMT_SEMAPHORE:
 		if (wmt_evt->whdr.flag == 2)
 			status = BTMTK_WMT_PATCH_UNDONE;
@@ -207,20 +259,69 @@ err_free_wc:
 err_free_skb:
 	kfree_skb(bdev->evt_skb);
 	bdev->evt_skb = NULL;
+	mutex_unlock(&bdev->wmt_lock);
 
 	return err;
+}
+
+static void btmtkuart_dynamic_work(struct work_struct *work)
+{
+	struct btmtkuart_dev *bdev = container_of(work, struct btmtkuart_dev,
+					       dynamic_work);
+	struct sk_buff *skb;
+	int err;
+	u8 index;
+
+	while ((skb = skb_dequeue(&bdev->dynamicq))) {
+		index = skb->data[5];
+		kfree_skb(skb);
+		bt_dev_info(bdev->hdev, "Dynamic patch requested index=%#x", index);
+		err = btmtk_setup_firmware_6653_dynamic(bdev->hdev, bdev->data->fwname,
+						      mtk_hci_wmt_sync, index);
+		bt_dev_info(bdev->hdev, "Dynamic patch index=%#x result=%d", index, err);
+	}
 }
 
 static int btmtkuart_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct btmtkuart_dev *bdev = hci_get_drvdata(hdev);
 	struct hci_event_hdr *hdr = (void *)skb->data;
+	bool wmt_reply = hdr->evt == HCI_EV_WMT;
 	int err;
+
+	/* MT6653 returns status + 248 feature bytes without the page byte. */
+	if ((bdev->data->flags & BTMTKUART_FLAG_CONNAC3) &&
+	    skb->len == 254 && hdr->evt == HCI_EV_CMD_COMPLETE &&
+	    get_unaligned_le16(skb->data + 3) == HCI_OP_LE_READ_ALL_LOCAL_FEATURES &&
+	    skb->data[5] == 0) {
+		if (skb_tailroom(skb) < 1 &&
+		    pskb_expand_head(skb, 0, 1, GFP_ATOMIC))
+			return -ENOMEM;
+		skb_put(skb, 1);
+		memmove(skb->data + 7, skb->data + 6, 248);
+		skb->data[6] = 0;
+		skb->data[1]++;
+	}
+
+	if ((bdev->data->flags & BTMTKUART_FLAG_CONNAC3) &&
+	    skb->len == 6 && !memcmp(skb->data, "\x0e\x04\x01\x01\xfe", 5)) {
+		skb_queue_tail(&bdev->dynamicq, skb);
+		schedule_work(&bdev->dynamic_work);
+		return 0;
+	}
+
+	if ((bdev->data->flags & BTMTKUART_FLAG_CONNAC3) && wmt_reply) {
+		struct btmtk_hci_wmt_evt *evt = (void *)skb->data;
+
+		wmt_reply = skb->len >= sizeof(*evt) &&
+			evt->whdr.op == bdev->wmt_expected_op;
+	}
 
 	/* When someone waits for the WMT event, the skb is being cloned
 	 * and being processed the events from there then.
 	 */
-	if (test_bit(BTMTKUART_TX_WAIT_VND_EVT, &bdev->tx_state)) {
+	if (wmt_reply &&
+	    test_bit(BTMTKUART_TX_WAIT_VND_EVT, &bdev->tx_state)) {
 		bdev->evt_skb = skb_clone(skb, GFP_KERNEL);
 		if (!bdev->evt_skb) {
 			err = -ENOMEM;
@@ -232,7 +333,7 @@ static int btmtkuart_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 	if (err < 0)
 		goto err_free_skb;
 
-	if (hdr->evt == HCI_EV_WMT) {
+	if (wmt_reply) {
 		if (test_and_clear_bit(BTMTKUART_TX_WAIT_VND_EVT,
 				       &bdev->tx_state)) {
 			/* Barrier to sync with other CPUs */
@@ -367,6 +468,21 @@ static void btmtkuart_recv(struct hci_dev *hdev, const u8 *data, size_t count)
 	int sz_left = count, sz_h4, adv;
 	int err;
 
+	/* CONNAC3 uses raw H4 on its UART, including ROM WMT commands. */
+	if (bdev->data->flags & BTMTKUART_FLAG_CONNAC3) {
+		bdev->rx_skb = h4_recv_buf(&bdev->hu, bdev->rx_skb, data,
+					 count, mtk_recv_pkts,
+					 ARRAY_SIZE(mtk_recv_pkts));
+		if (IS_ERR(bdev->rx_skb)) {
+			bt_dev_err_ratelimited(hdev,
+					"Frame reassembly failed (%ld), RX %zu: %*ph",
+					PTR_ERR(bdev->rx_skb), count,
+					(int)min_t(size_t, count, 16), data);
+			bdev->rx_skb = NULL;
+		}
+		return;
+	}
+
 	while (sz_left > 0) {
 		/*  The serial data received from MT7622 BT controller is
 		 *  at all time padded around with the STP header and tailer.
@@ -411,6 +527,15 @@ static size_t btmtkuart_receive_buf(struct serdev_device *serdev,
 				    const u8 *data, size_t count)
 {
 	struct btmtkuart_dev *bdev = serdev_device_get_drvdata(serdev);
+	size_t i, sample_len;
+
+	if (READ_ONCE(bdev->rom_query_active)) {
+		sample_len = min_t(size_t, count,
+				   sizeof(bdev->rom_rx_sample) -
+				   bdev->rom_rx_sample_len);
+		for (i = 0; i < sample_len; i++)
+			bdev->rom_rx_sample[bdev->rom_rx_sample_len++] = data[i];
+	}
 
 	btmtkuart_recv(bdev->hdev, data, count);
 
@@ -512,6 +637,7 @@ static int btmtkuart_open(struct hci_dev *hdev)
 			msleep(10);
 			gpiod_set_value_cansleep(rst, 1);
 			msleep(20);
+			devm_gpiod_put(&bdev->serdev->dev, rst);
 		}
 
 		err = serdev_device_set_baudrate(bdev->serdev, 115200);
@@ -554,6 +680,9 @@ static int btmtkuart_close(struct hci_dev *hdev)
 {
 	struct btmtkuart_dev *bdev = hci_get_drvdata(hdev);
 	struct device *dev = &bdev->serdev->dev;
+
+	cancel_work_sync(&bdev->dynamic_work);
+	skb_queue_purge(&bdev->dynamicq);
 
 	/* Shutdown the clock and power domain the device requires */
 	clk_disable_unprepare(bdev->clk);
@@ -679,6 +808,9 @@ static int btmtkuart_connac3_handshake(struct hci_dev *hdev)
 	struct btmtk_hci_wmt_params wmt_params;
 	/* set-uart payload: baud 24000000 (LE) + trailing config byte */
 	u8 set_uart[6] = { 0x00, 0x36, 0x6e, 0x01, 0x00, 0x03 };
+	u32 tx_before, rx_before;
+	char rx_sample[3 * sizeof(bdev->rom_rx_sample) + 1];
+	int i, len;
 	int err;
 
 	/*
@@ -694,9 +826,23 @@ static int btmtkuart_connac3_handshake(struct hci_dev *hdev)
 	wmt_params.data = NULL;
 	wmt_params.status = NULL;
 
+	tx_before = hdev->stat.byte_tx;
+	rx_before = hdev->stat.byte_rx;
+	bdev->rom_rx_sample_len = 0;
+	WRITE_ONCE(bdev->rom_query_active, true);
 	err = mtk_hci_wmt_sync(hdev, &wmt_params);
+	WRITE_ONCE(bdev->rom_query_active, false);
 	if (err < 0) {
-		bt_dev_err(hdev, "query uart failed (%d)", err);
+		len = 0;
+		for (i = 0; i < bdev->rom_rx_sample_len; i++)
+			len += scnprintf(rx_sample + len, sizeof(rx_sample) - len,
+					 "%02x%s", bdev->rom_rx_sample[i],
+					 i + 1 == bdev->rom_rx_sample_len ? "" : " ");
+		bt_dev_err(hdev,
+			   "query uart failed (%d, UART bytes tx=%u rx=%u, RX: %s)",
+			   err, hdev->stat.byte_tx - tx_before,
+			   hdev->stat.byte_rx - rx_before,
+			   bdev->rom_rx_sample_len ? rx_sample : "none");
 		return err;
 	}
 	bt_dev_info(hdev, "query uart done");
@@ -722,6 +868,16 @@ static int btmtkuart_connac3_handshake(struct hci_dev *hdev)
 
 	/* download firmware at 24M */
 	serdev_device_set_baudrate(bdev->serdev, 24000000);
+	wmt_params.op = BTMTK_WMT_WAKEUP;
+	wmt_params.flag = 0;
+	wmt_params.dlen = 0;
+	wmt_params.data = NULL;
+	err = mtk_hci_wmt_sync(hdev, &wmt_params);
+	if (err < 0) {
+		bt_dev_err(hdev, "UART wakeup failed (%d)", err);
+		return err;
+	}
+	bt_dev_info(hdev, "UART wakeup done");
 
 	err = btmtk_setup_firmware_79xx(hdev, bdev->data->fwname,
 					mtk_hci_wmt_sync, 0x6653);
@@ -888,6 +1044,9 @@ static int btmtkuart_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	/* Prepend skb with frame type */
 	memcpy(skb_push(skb, 1), &hci_skb_pkt_type(skb), 1);
 
+	if (bdev->data->flags & BTMTKUART_FLAG_CONNAC3)
+		goto queue;
+
 	/* Make sure that there is enough rooms for STP header and trailer */
 	if (unlikely(skb_headroom(skb) < sizeof(*shdr)) ||
 	    (skb_tailroom(skb) < MTK_STP_TLR_SIZE)) {
@@ -907,6 +1066,7 @@ static int btmtkuart_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	/* Add the STP trailer */
 	skb_put_zero(skb, MTK_STP_TLR_SIZE);
 
+queue:
 	skb_queue_tail(&bdev->txq, skb);
 
 	btmtkuart_tx_wakeup(bdev);
@@ -1005,6 +1165,9 @@ static int btmtkuart_probe(struct serdev_device *serdev)
 		return err;
 
 	INIT_WORK(&bdev->tx_work, btmtkuart_tx_work);
+	INIT_WORK(&bdev->dynamic_work, btmtkuart_dynamic_work);
+	mutex_init(&bdev->wmt_lock);
+	skb_queue_head_init(&bdev->dynamicq);
 	skb_queue_head_init(&bdev->txq);
 
 	/* Initialize and register HCI device */

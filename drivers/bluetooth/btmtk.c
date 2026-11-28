@@ -135,10 +135,11 @@ void btmtk_fw_get_filename(char *buf, size_t size, u32 dev_id, u32 fw_ver,
 }
 EXPORT_SYMBOL_GPL(btmtk_fw_get_filename);
 
-int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
-			      wmt_cmd_sync_func_t wmt_cmd_sync,
-			      u32 dev_id)
+static int btmtk_load_firmware_79xx(struct hci_dev *hdev, const char *fwname,
+				  wmt_cmd_sync_func_t wmt_cmd_sync,
+				  u32 dev_id, int bin_index)
 {
+	static const u32 mt6653_boot_types[] = { 0, 2, 3, 0x80, 0x90, 0x10000 };
 	struct btmtk_hci_wmt_params wmt_params;
 	struct btmtk_patch_header *hdr;
 	struct btmtk_global_desc *globaldesc = NULL;
@@ -146,9 +147,9 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 	const struct firmware *fw;
 	const u8 *fw_ptr;
 	const u8 *fw_bin_ptr;
-	int err, dlen, i, status;
+	int err, dlen, i, j, status;
 	u8 flag, first_block, retry;
-	u32 section_num, dl_size, section_offset;
+	u32 section_num, dl_size, section_offset, section_count;
 	u8 cmd[64];
 
 	err = request_firmware(&fw, fwname, &hdev->dev);
@@ -162,11 +163,28 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 	hdr = (struct btmtk_patch_header *)fw_ptr;
 	globaldesc = (struct btmtk_global_desc *)(fw_ptr + MTK_FW_ROM_PATCH_HEADER_SIZE);
 	section_num = le32_to_cpu(globaldesc->section_num);
+	section_count = bin_index >= 0 ? 1 :
+		dev_id == 0x6653 ? ARRAY_SIZE(mt6653_boot_types) : section_num;
 
 	bt_dev_info(hdev, "HW/SW Version: 0x%04x%04x, Build Time: %s",
 		    le16_to_cpu(hdr->hwver), le16_to_cpu(hdr->swver), hdr->datetime);
 
-	for (i = 0; i < section_num; i++) {
+	for (j = 0; j < section_count; j++) {
+		i = j;
+		if (dev_id == 0x6653) {
+			for (i = 0; i < section_num; i++) {
+				sectionmap = (struct btmtk_section_map *)(fw_bin_ptr +
+					MTK_FW_ROM_PATCH_HEADER_SIZE + MTK_FW_ROM_PATCH_GD_SIZE +
+					MTK_FW_ROM_PATCH_SEC_MAP_SIZE * i);
+				if (bin_index >= 0 ?
+				    ((le32_to_cpu(sectionmap->bin_info_spec.dlmodecrctype) >> 16) &
+				     0xff) == bin_index :
+				    le32_to_cpu(sectionmap->bin_info_spec.sectype) == mt6653_boot_types[j])
+					break;
+			}
+			if (i == section_num)
+				continue;
+		}
 		first_block = 1;
 		fw_ptr = fw_bin_ptr;
 		sectionmap = (struct btmtk_section_map *)(fw_ptr + MTK_FW_ROM_PATCH_HEADER_SIZE +
@@ -184,6 +202,10 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 			continue;
 
 		if (dl_size > 0) {
+			if (dev_id == 0x6653)
+				bt_dev_info(hdev, "Patch section %d type=%#x offset=%#x size=%u",
+					    i, le32_to_cpu(sectionmap->bin_info_spec.sectype),
+					    section_offset, dl_size);
 			retry = 20;
 			while (retry > 0) {
 				cmd[0] = 0; /* 0 means legacy dl mode. */
@@ -202,8 +224,8 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 
 				err = wmt_cmd_sync(hdev, &wmt_params);
 				if (err < 0) {
-					bt_dev_err(hdev, "Failed to send wmt patch dwnld (%d)",
-						   err);
+					bt_dev_err(hdev, "Patch section %d negotiation failed (%d)",
+						   i, err);
 					goto err_release_fw;
 				}
 
@@ -233,7 +255,10 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 
 			while (dl_size > 0) {
 				dlen = min_t(int, 250, dl_size);
-				if (first_block == 1) {
+				if (dev_id == 0x6653 && dl_size == dlen) {
+					flag = 3;
+					first_block = 0;
+				} else if (first_block == 1) {
 					flag = 1;
 					first_block = 0;
 				} else if (dl_size - dlen <= 0) {
@@ -245,18 +270,20 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 				wmt_params.flag = flag;
 				wmt_params.dlen = dlen;
 				wmt_params.data = fw_ptr;
+				if (dev_id == 0x6653)
+					wmt_params.status = NULL;
 
 				err = wmt_cmd_sync(hdev, &wmt_params);
 				/* Status BTMTK_WMT_PATCH_PROGRESS indicates firmware is
 				 * in process of being downloaded, which is not expected to
 				 * occur here.
 				 */
-				if (status == BTMTK_WMT_PATCH_PROGRESS) {
-					err = -EIO;
+				if (err < 0) {
+					bt_dev_err(hdev, "Patch section %d data failed offset=%zu phase=%u len=%d (%d)",
+						   i, (size_t)(fw_ptr - fw_bin_ptr), flag, dlen, err);
 					goto err_release_fw;
-				} else if (err < 0) {
-					bt_dev_err(hdev, "Failed to send wmt patch dwnld (%d)",
-						   err);
+				} else if (status == BTMTK_WMT_PATCH_PROGRESS) {
+					err = -EIO;
 					goto err_release_fw;
 				}
 
@@ -275,7 +302,20 @@ err_release_fw:
 
 	return err;
 }
+
+int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
+			    wmt_cmd_sync_func_t wmt_cmd_sync, u32 dev_id)
+{
+	return btmtk_load_firmware_79xx(hdev, fwname, wmt_cmd_sync, dev_id, -1);
+}
 EXPORT_SYMBOL_GPL(btmtk_setup_firmware_79xx);
+
+int btmtk_setup_firmware_6653_dynamic(struct hci_dev *hdev, const char *fwname,
+				    wmt_cmd_sync_func_t wmt_cmd_sync, u8 index)
+{
+	return btmtk_load_firmware_79xx(hdev, fwname, wmt_cmd_sync, 0x6653, index);
+}
+EXPORT_SYMBOL_GPL(btmtk_setup_firmware_6653_dynamic);
 
 int btmtk_setup_firmware(struct hci_dev *hdev, const char *fwname,
 			 wmt_cmd_sync_func_t wmt_cmd_sync)

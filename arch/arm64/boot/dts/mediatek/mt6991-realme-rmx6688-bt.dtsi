@@ -71,6 +71,18 @@
 };
 
 &{/soc} {
+	/* MT6991 APDMA channels 6/7, dedicated to UART3. */
+	bt_apdma: dma-controller@16540000 {
+		compatible = "mediatek,mt6985-uart-dma";
+		reg = <0 0x16540000 0 0x80>,
+		      <0 0x16540080 0 0x80>;
+		interrupts = <GIC_SPI 781 IRQ_TYPE_LEVEL_HIGH 0>,
+			     <GIC_SPI 782 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&pericfg_ao CLK_PERI_AO_AP_DMA_X32W_BCLK>;
+		#dma-cells = <1>;
+		dma-requests = <2>;
+	};
+
 	uarthub: uarthub@16060000 {
 		compatible = "mediatek,mt6991-uarthub";
 		reg = <0 0x16060000 0 0x1000>;
@@ -98,6 +110,8 @@
 		interrupts = <GIC_SPI 314 IRQ_TYPE_LEVEL_HIGH 0>;
 		clocks = <&clk208m>, <&pericfg_ao CLK_PERI_AO_UART3_BCLK>;
 		clock-names = "baud", "bus";
+		dmas = <&bt_apdma 0>, <&bt_apdma 1>;
+		dma-names = "tx", "rx";
 		peri-clock-con = <0x16640020 0xf 0x8>;
 		peri-wakeup = <0x16640050 0x2 0x2 0x1>;
 		peri-wakeup-sta = <0x16640054>;
