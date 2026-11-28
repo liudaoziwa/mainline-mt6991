@@ -33,7 +33,7 @@
 
 | 子系统 | 状态 / 卡点 |
 |---|---|
-| 蓝牙 (MT6653) | 正在从厂商 `bt/linux_v2` 改走**主线 BlueZ(`btmtk`/`btmtkuart`, serdev+H4+STP)**:驱动绑定、`hci0` 注册、connv3 电源、MT6653 握手代码均已实现;但 BT UART 经 **UARTHUB**,AP 第一帧始终无回应(`query uart failed -110`)。引脚复用/复位/uarthub 放行序列厂商 pre_on 顺序均已试过,疑点转向 uarthub 数据面与 connv3 上电竞争 |
+| 蓝牙 (MT6653) | 主线 BlueZ(`btmtk`/`btmtkuart`,serdev+H4+STP)已完成控制器启动与固件下载;#102 实机验证 `hci0`/BlueZ 可用,可发现并连接 `ubuntu-phone`,作为 A2DP 音频输出正常播放。偶有音频卡顿,稳定性/干扰原因仍待确认;其它设备发起配对的体验尚未确认 |
 | WiFi 热点 (SoftAP) | 开放 AP + NAT 可用(`GT7-Open`);**WPA2 4-way 仍失败**;为避免影响正常启动已 `systemctl disable hotspot`。详见 `doc/CONNECTIVITY_PORT_NOTES.md` §13.7 |
 | 数据面(上网) | ModemManager 控制面(握手/注册/APN profile/`mobile_data`)已通,modem 也已注册在 5G NR(`+C5GREG: 0,1`;`AT+CGDCONT?` 裸 `OK` = AP 从未配过 APN);但 `DATA_ACT` 被 modem 本地拒(`D2CPM_INVAL_ARG/NOT_PERM/NW_UNKNOWN`),`AT+CGACT=1,0` 报同一个 cause ⇒ 门槛在 modem 侧状态、与 MIPC payload 无关。缺 RIL 等价物给 ccmni 配地址 |
 | 系统 suspend/resume | 只支持 `s2idle`;`pm_test` 实测 `devices` 阶段卡死(第二个设备的 suspend 回调),深睡 `mem` 未做。详见 `doc/KEYS_SUSPEND_NOTES.md` §3.6 |
