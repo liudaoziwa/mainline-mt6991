@@ -884,6 +884,21 @@
 		status = "disabled";
 	};
 
+	pwm: pwm@16330000 {
+		compatible = "mediatek,mt6991-pwm";
+		reg = <0 0x16330000 0 0x1000>;
+		#pwm-cells = <2>;
+		interrupts = <GIC_SPI 319 IRQ_TYPE_LEVEL_HIGH 0>;
+		clocks = <&pericfg_ao CLK_PERI_AO_PWM_X16W_HCLK>,
+			 <&pericfg_ao CLK_PERI_AO_PWM_X16W_BCLK>,
+			 <&pericfg_ao CLK_PERI_AO_PWM_PWM_BCLK0>,
+			 <&pericfg_ao CLK_PERI_AO_PWM_PWM_BCLK1>,
+			 <&pericfg_ao CLK_PERI_AO_PWM_PWM_BCLK2>,
+			 <&pericfg_ao CLK_PERI_AO_PWM_PWM_BCLK3>;
+		clock-names = "top", "main", "pwm1", "pwm2", "pwm3", "pwm4";
+		status = "disabled";
+	};
+
 	/* SPI3 -- Goodix under-display fingerprint (fingerprint@0). */
 	spi3: spi@16170000 {
 		compatible = "mediatek,mt8196-spi", "mediatek,mt6991-spi";

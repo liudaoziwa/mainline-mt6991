@@ -27,6 +27,13 @@
 	model = "realme GT7 (RMX6688)";
 	compatible = "realme,rmx6688", "mediatek,mt6991";
 
+	irled {
+		compatible = "pwm-ir-tx";
+		pwms = <&pwm 0 26316>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_ir>;
+	};
+
 	chosen {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -395,6 +402,17 @@
 			reg = <0x0 0x1002d000 0x0 0x1000>;
 		};
 
+		pericfg_early: pericfg {
+			reg = <0 0x16640000 0 0x1000>;
+		};
+
+		/* PWM BCLK and channel 0 follow TOPCKGEN, as modelled by CCF. */
+		ir-pwm-clocks {
+			mediatek,bus = <&pericfg_early>;
+			mediatek,state = <0x20 0x000003c0 0x000003c0>;
+			mediatek,steps = <0x20 0x000003c0 0x000003c0 0>;
+		};
+
 		/*
 		 * pinctrl register bank 12 ("lb2", 0x13110000).  IES/PD/PU/SMT/DRV
 		 * are NOT in bank 0: mt8196's field tables give each pin group its
@@ -487,6 +505,16 @@
 					 <0x1e31 0x0f 0x0b>;
 			mediatek,steps = <0x1e31 0xffffffff 0x0b 0>,
 					 <0x1d15 0x00000003 0x00000001 20000>;
+		};
+
+		/* MT6373 VMCH, 3.0 V; preserve the factory voltage trim. */
+		ir-vmch {
+			mediatek,bus = <&pmif1>;
+			mediatek,usid = <0x05>;
+			mediatek,state = <0x1e1d 0x0f 0x0b>,
+					 <0x1cb1 0x03 0x01>;
+			mediatek,steps = <0x1e1d 0x0000000f 0x0b 0>,
+					 <0x1cb1 0x00000003 0x01 1000>;
 		};
 
 
@@ -1146,9 +1174,23 @@
 	status = "okay";
 };
 
+&pwm {
+	assigned-clocks = <&topckgen CLK_TOP_PWM>;
+	assigned-clock-parents = <&clk26m>;
+	status = "okay";
+};
+
 /* ---- Touchscreen (Synaptics S3910 on SPI6) ---- */
 
 &pio {
+	pinctrl_ir: ir-pins {
+		pins {
+			pinmux = <PINMUX_GPIO174__FUNC_PWM_0>;
+			bias-pull-down;
+			drive-strength = <MTK_DRIVE_4mA>;
+		};
+	};
+
 	pinctrl_spi6: spi6-pins {
 		pins1 {
 			pinmux = <PINMUX_GPIO81__FUNC_SPI6_B_CLK>,

@@ -47,7 +47,7 @@
 | 屏下指纹 | **⏸ 暂停(TEE 依赖)**;`oplus,fp_spi`(SPI3:CLK106/CS107/MOSI108/MISO109,IRQ114,RESET115,DVDD=MT6373 VFP 3.0V);**2026-11-13 内核 transport 已上机通**:SPI3+pinctrl+`fingerprint@0`+VFP pmic-early+`reg_fp_dvdd`+UFF **REE SPI** 驱动(`drivers/misc/mediatek/fingerprint/`,`/dev/fingerprint_dev`,不走 TEE);`/dev/fingerprint_dev` 创建,power/reset/raw SPI/IRQ 全通,**userspace 未做**;stock HAL 实测走 TEE(`/dev/mobicore-user`),REE SPI 驱动无法直接配;最新 Image md5 `6f89706c…` |
 | 振动马达 | `awinic,aw8697_haptic` @ i2c5 0x5a(chip id 0x9270 = AW86927);**2026-11-13 已上机**:`aw86927-haptics` 注册,FF 播放时 `GLBRD5 0x00→0x07→0x00`、`DONEI` 置位;仅 EINT 28 未计数(不影响播放) |
 | NFC | `tms,nfc`(THN31)@ i2c13 0x28;未移植 |
-| 红外遥控 | `oplus,kookong_ir_core` / `oplus,kookong_ir_pwm`;未移植 |
+| 红外发射 | **2026-11-28 #103 出光已验证**：PWM0 / GPIO174 + MT6373 VMCH 3.0V，主线 `pwm-mediatek` / `pwm-ir-tx`，原生 `/dev/lirc0`；支持载波、占空比与 raw pulse/space，用户摄像头确认周期性出光；家电遥控码、距离和外部时序精度待测 |
 | 耳机 / 听筒 / 麦克风 | MT6681(`scp-i2c1` 0x6b)移植进行中:MFD+codec、SCP i2c 通道、capture(`UL0`→ADDA)已上机,`arecord` 可打开,但 **MTKAIF 线无数据(录音全零)**;耳机检测/通话音频仍不可用 |
 | 语音通话 / VoLTE | 依赖 modem 语音 + MT6681 通话音频 + IMS/RIL;未做 |
 | 双卡 / DSDS(SIM2) | FDT 有 `oplus,sim_detect`;目前只在单卡上验证过,SIM2/双卡未验证 |
