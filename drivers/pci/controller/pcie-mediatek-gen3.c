@@ -1893,9 +1893,21 @@ int mtk_pcie_probe_port(int port)
 }
 EXPORT_SYMBOL(mtk_pcie_probe_port);
 
+static int mtk_pcie_endpoint_bound(struct pci_dev *pdev, void *data)
+{
+	bool *bound = data;
+
+	if (!pci_is_bridge(pdev) && pdev->driver)
+		*bound = true;
+	return *bound;
+}
+
 int mtk_pcie_remove_port(int port)
 {
 	struct platform_device *pdev;
+	struct mtk_pcie_port *pcie_port;
+	struct pci_host_bridge *host;
+	bool bound = false;
 
 	pdev = mtk_pcie_find_pdev_by_port(port);
 	if (!pdev) {
@@ -1905,15 +1917,21 @@ int mtk_pcie_remove_port(int port)
 
 	mtk_pcie_dump_link_info(port);
 
-	/*
-	 * Do not unbind the host here.  The vendor Wi-Fi driver calls this
-	 * before its probe to reset a connsys chip that may have been powered
-	 * on by the bootloader, but mainline probes this host fresh.  Unbinding
-	 * triggers the vendor Wi-Fi driver's PCIe teardown, which leaks its MSI
-	 * vectors (mtk_pci_driver has no .remove) and crashes
-	 * msi_device_data_release().  The host is already in a clean state, so
-	 * the pre-probe remove is unnecessary.
+	/* Rebuild stale links after connsys power cycles, but never tear down
+	 * an endpoint whose driver still owns IRQs and DMA resources.
 	 */
+	device_lock(&pdev->dev);
+	if (pdev->dev.driver) {
+		pcie_port = platform_get_drvdata(pdev);
+		host = pci_host_bridge_from_priv(pcie_port);
+		pci_walk_bus(host->bus, mtk_pcie_endpoint_bound, &bound);
+		if (bound) {
+			device_unlock(&pdev->dev);
+			return -EBUSY;
+		}
+	}
+	device_unlock(&pdev->dev);
+	device_release_driver(&pdev->dev);
 	return 0;
 }
 EXPORT_SYMBOL(mtk_pcie_remove_port);

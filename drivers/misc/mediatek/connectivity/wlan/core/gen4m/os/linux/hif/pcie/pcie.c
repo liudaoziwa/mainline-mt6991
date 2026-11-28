@@ -3066,7 +3066,9 @@ int32_t glBusFuncOn(void)
 	 * Due to connsys chip may be powered on before platform is powered on,
 	 * need to remove pcie port first to ensure no resource is occupied.
 	 */
-	mtk_pcie_remove_port(0);
+	ret = mtk_pcie_remove_port(0);
+	if (ret)
+		return ret;
 	ret = mtk_pcie_probe_port(0);
 	if (ret) {
 		DBGLOG(HAL, ERROR, "mtk_pcie_probe_port failed, ret=%d\n",
