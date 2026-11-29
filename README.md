@@ -1,6 +1,6 @@
 # RMX6688 (realme GT7 / Dimensity 9400+ / MT6991) mainline bring-up
 
-> 状态更新：2026-11-29，Linux 7.3.5，当前镜像#124（MT6685 RTC读写/重启保时已通；#122双麦克风修复保留）；蓝牙验收/回退基线#120，s2idle基本功能基线#116、提交源码重建验收#117，#122音频联合回归已通过。
+> 状态更新：2026-11-30，Linux 7.3.5，当前镜像#126（MT6379手电筒多档及用户手动s2idle后重新点亮通过；#124 RTC、#122双麦克风修复保留）；蓝牙验收/回退基线#120，s2idle基本功能基线#116、提交源码重建验收#117，#122音频联合回归已通过。
 > **s2idle基本功能已完成**：完全熄屏、音量下唤醒、桌面/触摸及Wi-Fi恢复。
 > 长期稳定性、整机功耗、电源键唤醒与deep仍待完成；基带未READY回归和ADSP/功放错误见下方“s2idle修复与验证”。
 
@@ -35,6 +35,7 @@
 | 系统 suspend/resume (s2idle) | **基本功能完成（#116）**：devices/platform异步分级通过，真实挂起完全熄屏、音量下IRQ25唤醒、桌面/触摸及Wi-Fi正常恢复，无本轮panic/服务watchdog重启；仅s2idle/freeze，完整低功耗与长期稳定性待验。 |
 | 桌面系统 | Ubuntu 26.10 + GNOME/mutter 稳定运行 |
 | 桌面软件 | Firefox 160.0 snap 可安装/运行;内核 `SQUASHFS_LZO/LZ4` + `FUSE_FS` + `BLK_DEV_LOOP_MIN_COUNT=32` |
+| 手电筒 / MT6379 | #126：FLED1/FLED3（输出0、2）同时启用；`/sys/class/leds/white:torch`，16档、合计50–200mA。多档开关、持续点亮及用户手动s2idle后再次点亮通过，用户确认实际出光。故障轮询保护；带灯挂起/关机熄灯未专项验收，高电流相机闪光未实现。工具：`tools/mt6379-torch.py`。 |
 | 日志通道 | pstore/ramoops 可保存 panic 前日志;CCCI 日志分三档,`echo 1 > /sys/kernel/ccci/mdsys/debug` 可临时放开 `[ccci_rx]` 等降噪项 |
 
 ### 未完成 / 阻塞 ❌
@@ -51,7 +52,7 @@
 | 10-bit / HDR scanout | **2026-10-18 实测可行、暂不采用**:XR30 编码 `0x20102` 能正确显示;残余朦胧来自下游 8bpp 量化,桌面收益≈0,默认保持 8-bit。详见 `doc/DISPLAY_COLOR_NOTES.md` |
 | 卫星通信 | **本机不支持**(FDT 有 `oplus,701_satellite` 节点但硬件未实配) |
 | MT6373/MT6363 PMIC 驱动 | 卡在主线 PMIF 的 EXT_REG_LONG(16-bit 长地址)超时 ⇒ 完整 regulator 驱动未启用;触摸 AVDD 由内核 `mt6991-pmic-early`(DT 序列,bare SWINF)接管,其它上电仍走 raw SPMI/寄存器 |
-| 相机 / 闪光灯 / ToF | FDT 有 cam0/1/2/4/6、EEPROM、AF(`ak7377m`)/OIS、`tof8801`、`flashlight_core`;mainline **整块未移植**(无 `/dev/video*`) |
+| 相机 / 闪光灯 / ToF | FDT 有 cam0/1/2/4/6、EEPROM、AF(`ak7377m`)/OIS、`tof8801`、`flashlight_core`;相机/ToF及高电流闪光未移植；MT6379手电筒常亮已通（见已实现表） |
 | 屏下指纹 | **⏸ 暂停(TEE 依赖)**;`oplus,fp_spi`(SPI3:CLK106/CS107/MOSI108/MISO109,IRQ114,RESET115,DVDD=MT6373 VFP 3.0V);**2026-11-13 内核 transport 已上机通**:SPI3+pinctrl+`fingerprint@0`+VFP pmic-early+`reg_fp_dvdd`+UFF **REE SPI** 驱动(`drivers/misc/mediatek/fingerprint/`,`/dev/fingerprint_dev`,不走 TEE);`/dev/fingerprint_dev` 创建,power/reset/raw SPI/IRQ 全通,**userspace 未做**;stock HAL 实测走 TEE(`/dev/mobicore-user`),REE SPI 驱动无法直接配;最新 Image md5 `6f89706c…` |
 | 振动马达 | `awinic,aw8697_haptic` @ i2c5 0x5a(chip id 0x9270 = AW86927);**2026-11-13 已上机**:`aw86927-haptics` 注册,FF 播放时 `GLBRD5 0x00→0x07→0x00`、`DONEI` 置位;仅 EINT 28 未计数(不影响播放) |
 | NFC | `tms,nfc`(THN31)@ i2c13 0x28;未移植 |
@@ -62,6 +63,25 @@
 | USB-C DP Alt Mode / 外接显示 | FDT 有 `usb-dp-selector`/`dptx`/`edp-tx`;当前 USB-C 只做 host 数据,未移植 DP/eDP,外接屏未验证 |
 | USB device / gadget 模式 | 当前 `USB_MTU3_HOST=y` + mtk-xhci,只能做 host;要 adb/MTP/RNDIS 需重新启用 gadget(早期 CDC-ACM 见 `doc/archive/usb-gadget-progress-summary.md`) |
 | RTC 闹钟 / 定时唤醒 | #124基础计时已通；PMIC中断链、`wakealarm`、定时开机尚未实现。彻底关机后人工开机保时、长期漂移仍待验证。 |
+
+## MT6379手电筒（2026-11-30，#126）
+
+驱动复用MT6379充电父设备的regmap，按`led-sources=<0 2>`原子启用两路；
+原厂正常点亮`FLED_EN=0x35`，单独启用会触发短路故障。默认关闭，
+亮度1–16对应两路合计50–200mA（每档10mA）；开启时每250ms轮询故障，
+故障/读取失败关闭，关闭失败保留重试。挂起、关机和驱动释放路径实现熄灯。
+
+```sh
+sudo python3 tools/mt6379-torch.py pulse --level 6 --seconds 10
+python3 tools/mt6379-torch.py status
+sudo python3 tools/mt6379-torch.py off
+```
+
+x99完整build.sh构建#126通过，boot_a刷写并全分区回读一致。1/6/16档各5秒、
+最低档10秒及多轮关闭通过；用户手动s2idle后6档10秒通过，用户确认两次实际出光，
+内核无手电筒故障日志，测试结束已关闭。此次s2idle日志进入/退出约0.98秒，
+不代表长驻留验收；带灯挂起自动熄灯、关机熄灯、长期与温升尚待专项验证。
+相机高电流闪光、V4L2同步与桌面快捷开关未实现。
 
 ## 蓝牙原机校准（2026-11-29，#120验收收尾）
 

@@ -1042,6 +1042,15 @@ config LEDS_ACER_A500
 	  This option enables support for the Power Button LED of
 	  Acer Iconia Tab A500.
 
+config LEDS_MT6379_TORCH
+	tristate "MediaTek MT6379 torch LEDs"
+	depends on LEDS_CLASS && CHARGER_MT6379 && OF
+	help
+	  Constant-current torch LEDs on the MT6379 PMIC, using the regmap
+	  supplied by the charger driver. Flash strobe is not supported.
+	  Fault status is polled while enabled; suspend and shutdown turn
+	  all channels off without restoring them automatically.
+
 source "drivers/leds/blink/Kconfig"
 
 comment "Flash and Torch LED drivers"

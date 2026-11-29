@@ -14,6 +14,7 @@
 
 #include "mt6991.dtsi"
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/mt6991-pinfunc.h>
 #include "mt6991-realme-rmx6688-connectivity.dtsi"
 #include "mt6991-realme-rmx6688-pcie.dtsi"
@@ -865,6 +866,21 @@
  * and the repeater driver picks up the parent regmap via dev_get_regmap().
  */
 &mt6379 {
+	led-controller {
+		compatible = "mediatek,mt6379-torch";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* Stock torch enables FLED1 and FLED3 together (FLED_EN = 0x35). */
+		led@0 {
+			reg = <0>;
+			led-sources = <0 2>;
+			color = <LED_COLOR_ID_WHITE>;
+			function = LED_FUNCTION_TORCH;
+			led-max-microamp = <200000>;
+		};
+	};
+
 	mt6379_eusb2_repeater: eusb2-repeater@d00 {
 		compatible = "mtk,mt6379-eusb2-repeater";
 		reg = <0xd00>;
