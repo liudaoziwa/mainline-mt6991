@@ -1,6 +1,6 @@
 # RMX6688 (realme GT7 / Dimensity 9400+ / MT6991) mainline bring-up
 
-> 状态更新：2026-11-29，Linux 7.3.5，当前蓝牙实测镜像#119，s2idle基线#116。
+> 状态更新：2026-11-29，Linux 7.3.5，当前蓝牙验收镜像#120，s2idle基线#116。
 > **s2idle基本功能已完成**：完全熄屏、音量下唤醒、桌面/触摸及Wi-Fi恢复。
 > 长期稳定性、整机功耗、电源键唤醒与deep仍待完成；基带未READY回归和ADSP/功放错误见下方“s2idle修复与验证”。
 
@@ -20,7 +20,7 @@
 | 触摸屏 | Synaptics S3910 (TCM v1, SPI6):单点/多点、量程 12799×27999→1280×2800、边缘校准;固件不自动刷写。AVDD(MT6373 VTP 3.1V)已交给内核:`mt6991-pmic-early` 在 subsys_initcall 用 DT 序列(bare SWINF)拉起,早于 SPI6/syna-tcm 首次 probe,init 不再上电、不再 unbind/rebind |
 | USB-C (host/OTG) | 端口 **host-only**(MTU3 host + mtk-xhci):OTG 转接器下 U 盘/键鼠枚举正常。**MT6379 TCPC 自动 CC 角色切换**(500ms 轮询,PD 窗口须单字节读):待机 DRP toggling;外设(CC=Rd)插入自动开 OTG 5V boost,拔掉自动关并 re-arm;充电器(CC=Rp)插入自动关 boost,5V 充电不受影响。U 盘/充电器交替插拔任意顺序实测可靠(b60,5 个循环零报错)。调试用串口/RNDIS gadget 已退休,eUSB2 repeater phy 链保留 |
 | WiFi | MT6653 (connv3, PCIe HIF):扫描/认证/关联/WPA2 四次握手/联网全部正常;conninfra+connadp+connfem+gen4m+PCIe 全量内建。**日志降噪**:`.is_en_sw_emi_read=FALSE` 关掉那条永不回 MSI 的 CB-DMA debug 读(`halMbuRead` 1698→0、EMI MPU 告警 18→0),`kalIsNoMmioReadReason` 不再成立 ⇒ debug dump 自动回退 MMIO,信息不丢 |
-| 蓝牙 (MT6653) | 主线 BlueZ/btmtkuart、serdev raw H4、UARTHUB bypass、UART APDMA；配对/A2DP接收播放已通。#119接入设备原机地址、XO、OEM FEM与功率/RSSI校准，用户确认较远位置接收播放正常；长时间、Wi-Fi并发及本版s2idle仍待回归。 |
+| 蓝牙 (MT6653) | 主线 BlueZ/btmtkuart、serdev raw H4、UARTHUB bypass、UART APDMA；配对/A2DP接收播放已通。#120原机地址、XO、OEM FEM与功率/RSSI校准生效，用户复测确认功能正常，本轮收尾；#119较远位置接收播放正常。长时间量化、Wi-Fi吞吐并发及s2idle联合回归另行验收。 |
 | Connectivity 电源栈 | connv3/conninfra、connfem(FEM)、NVRAM 加载、自动上电 |
 | 电池电量计 | TI bq27541 @ i2c0 0x55;`/sys/class/power_supply/` 暴露容量/电压/电流/温度,GNOME 显示电量。只读。**i2c0 必须 100kHz**(400kHz 会超时读不到) |
 | 充电 (5V 标准) | MT6379(SPMI USID 0x0e):内核驱动(SPMI 控制器 + `mt6379_charger`)把 `AICR`/`ICHG` 提到 3A 并每 500 ms 轮询重设(抗拔插)。实测 `Charging` ~2.6A;**厂商快充(VOOC)未做** |
@@ -61,7 +61,7 @@
 | USB device / gadget 模式 | 当前 `USB_MTU3_HOST=y` + mtk-xhci,只能做 host;要 adb/MTP/RNDIS 需重新启用 gadget(早期 CDC-ACM 见 `doc/archive/usb-gadget-progress-summary.md`) |
 | 硬件 RTC / 定时唤醒 | FDT 有 `mediatek,mt6685-rtc`(SPMI MT6685 MFD),无驱动 ⇒ 开机时间不持久、`wakealarm`/定时开机不可用 |
 
-## 蓝牙原机校准（2026-11-29，#119）
+## 蓝牙原机校准（2026-11-29，#120验收收尾）
 
 MT6653 的初始化依据本机 Android HCI 读写采集及 OEM 设备树核对：固件下载前
 发送 CONNXO，type3 补丁段完成后发送 connfem SKU，功能开启后设置原机地址并
@@ -79,17 +79,20 @@ python3 tools/bt-mt6653-prepare.py /path/to/APCFG/APRDEB initramfs/firmware \
   --bt-fw-config initramfs/firmware/BT_FW.cfg
 ```
 
-验证：x99完整build.sh构建#119；boot_a写入并全分区回读一致。启动前后两次
-蓝牙初始化及一次power off/on均成功，原机地址生效、Powered=yes；Wi-Fi/SSH正常。
-用户确认重新配对后较远位置可接收播放。尚未完成长时间量化、Wi-Fi吞吐并发、
-多profile及本版s2idle回归，启动PCIe AER/SDES残余另需处理。
+验证：#119已完成初始化及一次power off/on，用户确认重新配对后较远位置可接收播放。
+#120从已提交的内核`4792cc82b`、嵌套initramfs `9c524a3`同步到x99，完整build.sh
+构建，最终cpio核验通过，boot_a全分区回读一致。Wi-Fi/SSH、两次蓝牙初始化正常，
+用户重新测试确认功能正常，**本轮蓝牙移植及原机校准收尾**。
+长时间量化、Wi-Fi吞吐并发、多profile及本版s2idle联合回归尚未专项验收；
+启动PCIe AER/SDES残余另行处理，不据本次功能验收宣称这些问题已解决。
 
 #118曾因同步未结束便启动构建，打包init缺少已有的固件保留逻辑，switch_root后
 BT/TFA/Wi-Fi请求固件返回-2。#119严格先完成同步再构建，并核验最终cpio中init
 包含固件保留逻辑及三个设备记录，Wi-Fi恢复；不能将#118故障归为RF参数错误。
 
-验证镜像 `/a/boot-bt-nvram-119.img` SHA256：
-`4e86c4c01eaf66dd3e7e967a19d0c696a7f429d080c9556661e1a01d7c4fdff5`。
+验收镜像 `/a/boot-bt-git-120.img` SHA256：
+`7fbc5371a673fd650debfb5e4596a980a9df3d5acb3736334fd43cf11141d943`。
+原机校准实现提交：`683c38f37`、`c96203126`；固件记录提交：嵌套仓库`9c524a3`。
 本地取证目录 `/a/mainline/log/bt-nvram-android-20261129/` 不随源码发布。
 
 ## s2idle修复与验证（2026-11-29）
