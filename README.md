@@ -1,5 +1,9 @@
 # RMX6688 (realme GT7 / Dimensity 9400+ / MT6991) mainline bring-up
 
+> 状态更新：2026-11-29，Linux 7.3.5，实机验证镜像#116。
+> **s2idle基本功能已完成**：完全熄屏、音量下唤醒、桌面/触摸及Wi-Fi恢复。
+> 长期稳定性、整机功耗、电源键唤醒与deep仍待完成；基带未READY回归和ADSP/功放错误见下方“s2idle修复与验证”。
+
 ## 功能现状
 
 ### 已实现 / 正常工作 ✅
@@ -11,8 +15,8 @@
 | DRM + 面板 | EXDMA3+BLENDER+OUTPROC 新架构;1280×2800;**60/90/120/144Hz**;DSC 1.2;DPMS off/on;`mediatekdrmfb` fbdev 控制台 |
 | 显示颜色 | 强制 OVL 只 advertise 8-bit(历史原因:24.04 mutter 会选 10-bit XR30;当前 **26.10** 继续沿用 8-bit,颜色正常) |
 | 屏幕亮度 | AE031 面板 DCS `0x51`(非 PWM),自带 `backlight` 设备;保守上限 `0x800`/默认 `0x600`(厂商正常上限 `0xe0e`/硬件 `0xffe`),GNOME 滑块可调 |
-| GPU | panthor / Immortalis-G925:probe、渲染、devfreq/DVFS(338–1612MHz);修了空闲 runtime-PM 循环崩溃 |
-| 音频 / 扬声器 | ✅ **扬声器已出声**:TFA9873×2(i2c6 0x34/0x35)+ AFE `I2SOUT4`。根因是 MT6991 i2c 的 `SLAVE_ADDR1=0x94`(mainline 误写 0x04,导致所有 i2c6 器件 NAK);已补 9873 支持、DPCM `DL1` FE→`I2SOUT4` BE、BE startup 自动打开 `AFE_CONN026/027` 的 `DL1` 连接;`pw-play` 440Hz 实机正常。**耳机/听筒/麦克风依赖 MT6681,移植进行中(见下)** |
+| GPU | panthor / Immortalis-G925:probe、渲染、devfreq/DVFS(338–1612MHz);修了空闲 runtime-PM 循环崩溃；2026-11-27 修复 MT6991 GPU/stack 双域 OPP 提交与反馈 |
+| 音频 / 扬声器 | ✅ **扬声器已出声**:TFA9873×2(i2c6 0x34/0x35)+ AFE `I2SOUT4`。根因是 MT6991 i2c 的 `SLAVE_ADDR1=0x94`(mainline 误写 0x04,导致所有 i2c6 器件 NAK);已补 9873 支持、DPCM `DL1` FE→`I2SOUT4` BE、BE startup 自动打开 `AFE_CONN026/027` 的 `DL1` 连接;`pw-play` 440Hz 实机正常。**ADSP-INFRA关域-110和TFA校准数据未集齐日志尚待修复**，出声不等于校准/电源状态正确。**耳机/听筒/麦克风依赖 MT6681,移植进行中(见下)** |
 | 触摸屏 | Synaptics S3910 (TCM v1, SPI6):单点/多点、量程 12799×27999→1280×2800、边缘校准;固件不自动刷写。AVDD(MT6373 VTP 3.1V)已交给内核:`mt6991-pmic-early` 在 subsys_initcall 用 DT 序列(bare SWINF)拉起,早于 SPI6/syna-tcm 首次 probe,init 不再上电、不再 unbind/rebind |
 | USB-C (host/OTG) | 端口 **host-only**(MTU3 host + mtk-xhci):OTG 转接器下 U 盘/键鼠枚举正常。**MT6379 TCPC 自动 CC 角色切换**(500ms 轮询,PD 窗口须单字节读):待机 DRP toggling;外设(CC=Rd)插入自动开 OTG 5V boost,拔掉自动关并 re-arm;充电器(CC=Rp)插入自动关 boost,5V 充电不受影响。U 盘/充电器交替插拔任意顺序实测可靠(b60,5 个循环零报错)。调试用串口/RNDIS gadget 已退休,eUSB2 repeater phy 链保留 |
 | WiFi | MT6653 (connv3, PCIe HIF):扫描/认证/关联/WPA2 四次握手/联网全部正常;conninfra+connadp+connfem+gen4m+PCIe 全量内建。**日志降噪**:`.is_en_sw_emi_read=FALSE` 关掉那条永不回 MSI 的 CB-DMA debug 读(`halMbuRead` 1698→0、EMI MPU 告警 18→0),`kalIsNoMmioReadReason` 不再成立 ⇒ debug dump 自动回退 MMIO,信息不丢 |
@@ -22,9 +26,10 @@
 | PMIC 栈 | mt6363/mt6373/mt6368/mt6369 四颗全部 `pmic_mng_register_device ok`;connv3 PMIC(mt6373)注册成功;MT6379 eUSB2 repeater probe+power on。主线无 MTK PMIC MFD ⇒ 触摸 VTP 已由内核 `mt6991-pmic-early`(DT 序列 + bare SWINF,subsys_initcall)接管;MT6363 三轨 `md-rails` 已由同一个 pmic-early 的 DT 子节点接管(b42 验证 `already in the target state`,init 副本已删);MT6373 PIO1/2/VAUD18 + GPIO 复位(codec-en GPIO9)由 pmic-early 早期序列接管,init 副本已删(2026-10-17) |
 | 按键 (电源/音量) | 电源=MT6363 PWRKEY、音量上=MT6363 HOMEKEY(`mt6363-spmi-keys` 轮询 `TOPSTATUS`,因 MT6991 SPMI 无 IRQ domain);音量下=`gpio-keys` GPIO11。实机可用 |
 | SCP (RV33 tinysys) | 以模块形式跑:`scp.ko` / `ccci_fsm_scp.ko`(AP 侧 CCISM)/ `connscp.ko` / `clk-mt6991-drv.ko` / `sensorhub_probe.ko`。`SCP READY` + `freq=190`(DVFS 工作)、ULPOSC cali 通过、AP↔SCP IPI/CCISM 双向通;`scp_ap_ready` sysfs + init `wait_scp_ready()` 保证 modem 在 SCP 完全就绪后再启动 |
-| 基带 / Modem (M80) | CCCI/eccci 全量内建 + port_tty.c 给出**真 AT tty `/dev/ttyCCCI0`**;ch14 FS 由内核 `port_fs_reply()` 全量应答(§CCCI_FS_RE_HANDOFF),RPC `0x400F`/`0x4010`/`0x4014` 已内核实现;mdota(901 文件 8.6MB)以 `port_char_mdata` 编进内核。实测 `md_state 0→2→3→4 READY`(25–28 s),长时间零 EE / 零 `-1001`;ModemManager(`mtk-soc` 插件)控制面已通 |
+| 基带 / Modem (M80) | 历史曾实现READY、AT tty、FS/RPC和ModemManager控制面；**当前存在未READY/STOP-START回归**，引入版本尚未定位，按用户要求延期。异常循环可经SCP IRQ288提前唤醒s2idle；不能沿用“READY稳定、仅剩数据面”的历史结论。 |
 | 热管理 (LVTS) | 31 传感器(25 有效);LVTS 硬件热复位保护,不做软件降频 |
 | 传感器 (SCP sensorhub) | 复用 stock SCP 固件,由它驱动 **bmi2xy 加速度+陀螺 / akm09919 磁力计 / tcs3720 距离+ALS**;AP 侧 `sensorhub_probe.ko` 做 IPI/ready 握手、6 个共享内存环(数据/super/列表/调试/cmd)与按 IIO buffer 开关 FW 传感器类型(accel 1 / gyro 4 / mag 2 / prox 8 / cct 95)。用户态 5 个 IIO 设备:`bmi2xy`(s16 mg,9806 µm/s²,mount matrix 修正 ⇒ GNOME 自动旋转)、`bmi2xy_gyro`(s32 µrad/s,10 ms)、`akm09919_mag`(s32 nT ⇒ µT)、`tcs3720_ps`(FW 已阈值化,nearlevel=1)、`tcs3720_light`(lux 取自 cct 多通道 **super 环** value[10],~1 Hz ⇒ 自动亮度);cct 值布局 v[0]=色温K、v[3..6]=RGBC、v[10]=lux |
+| 系统 suspend/resume (s2idle) | **基本功能完成（#116）**：devices/platform异步分级通过，真实挂起完全熄屏、音量下IRQ25唤醒、桌面/触摸及Wi-Fi正常恢复，无本轮panic/服务watchdog重启；仅s2idle/freeze，完整低功耗与长期稳定性待验。 |
 | 桌面系统 | Ubuntu 26.10 + GNOME/mutter 稳定运行 |
 | 桌面软件 | Firefox 160.0 snap 可安装/运行;内核 `SQUASHFS_LZO/LZ4` + `FUSE_FS` + `BLK_DEV_LOOP_MIN_COUNT=32` |
 | 日志通道 | pstore/ramoops 可保存 panic 前日志;CCCI 日志分三档,`echo 1 > /sys/kernel/ccci/mdsys/debug` 可临时放开 `[ccci_rx]` 等降噪项 |
@@ -33,10 +38,10 @@
 
 | 子系统 | 状态 / 卡点 |
 |---|---|
-| 蓝牙 (MT6653) | 主线 BlueZ(`btmtk`/`btmtkuart`,serdev+H4+STP)已完成控制器启动与固件下载;#102 实机验证 `hci0`/BlueZ 可用,可发现并连接 `ubuntu-phone`,作为 A2DP 音频输出正常播放。偶有音频卡顿,稳定性/干扰原因仍待确认;其它设备发起配对的体验尚未确认 |
+| 蓝牙 (MT6653) | 正在从厂商 `bt/linux_v2` 改走**主线 BlueZ(`btmtk`/`btmtkuart`, serdev+H4+STP)**:驱动绑定、`hci0` 注册、connv3 电源、MT6653 握手代码均已实现;但 BT UART 经 **UARTHUB**,AP 第一帧始终无回应(`query uart failed -110`)。引脚复用/复位/uarthub 放行序列厂商 pre_on 顺序均已试过,疑点转向 uarthub 数据面与 connv3 上电竞争 |
 | WiFi 热点 (SoftAP) | 开放 AP + NAT 可用(`GT7-Open`);**WPA2 4-way 仍失败**;为避免影响正常启动已 `systemctl disable hotspot`。详见 `doc/CONNECTIVITY_PORT_NOTES.md` §13.7 |
-| 数据面(上网) | ModemManager 控制面(握手/注册/APN profile/`mobile_data`)已通,modem 也已注册在 5G NR(`+C5GREG: 0,1`;`AT+CGDCONT?` 裸 `OK` = AP 从未配过 APN);但 `DATA_ACT` 被 modem 本地拒(`D2CPM_INVAL_ARG/NOT_PERM/NW_UNKNOWN`),`AT+CGACT=1,0` 报同一个 cause ⇒ 门槛在 modem 侧状态、与 MIPC payload 无关。缺 RIL 等价物给 ccmni 配地址 |
-| 系统 suspend/resume | 只支持 `s2idle`;`pm_test` 实测 `devices` 阶段卡死(第二个设备的 suspend 回调),深睡 `mem` 未做。详见 `doc/KEYS_SUSPEND_NOTES.md` §3.6 |
+| 数据面(上网) | 以下为历史READY条件下的独立问题，须先修当前未READY回归：ModemManager 控制面(握手/注册/APN profile/`mobile_data`)已通,modem 也已注册在 5G NR(`+C5GREG: 0,1`;`AT+CGDCONT?` 裸 `OK` = AP 从未配过 APN);但 `DATA_ACT` 被 modem 本地拒(`D2CPM_INVAL_ARG/NOT_PERM/NW_UNKNOWN`),`AT+CGACT=1,0` 报同一个 cause ⇒ 门槛在 modem 侧状态、与 MIPC payload 无关。缺 RIL 等价物给 ccmni 配地址 |
+| s2idle后续验收 | 基本关屏/音量下恢复已完成；#116长驻留/重复稳定性、正常READY基带条件、整机功耗、电源键唤醒仍待验；deep未做。 |
 | 快充 VOOC/SuperVOOC | 需电荷泵 `mt6379_2p`(i2c3 0x53)+专有协议+OPPO 框架;当前仅 5V 标准充电 |
 | GPS | **内核侧 100% 打通**(`gps_drv_dl_v062` + DTS `gps@40c00000` + connv2 上电 WDT 修复;chipid/MCU/GDL 链路全通);卡在厂商 userspace(`mnld` 依赖 Android binder)。详见 `doc/GPS_PORT_NOTES.md` |
 | 冷启动无 LK 显示 | 依赖 bootloader 显示的中间级(PHY/mutex/blender)尚未由主线完整接管 |
@@ -54,6 +59,66 @@
 | USB-C DP Alt Mode / 外接显示 | FDT 有 `usb-dp-selector`/`dptx`/`edp-tx`;当前 USB-C 只做 host 数据,未移植 DP/eDP,外接屏未验证 |
 | USB device / gadget 模式 | 当前 `USB_MTU3_HOST=y` + mtk-xhci,只能做 host;要 adb/MTP/RNDIS 需重新启用 gadget(早期 CDC-ACM 见 `doc/archive/usb-gadget-progress-summary.md`) |
 | 硬件 RTC / 定时唤醒 | FDT 有 `mediatek,mt6685-rtc`(SPMI MT6685 MFD),无驱动 ⇒ 开机时间不持久、`wakealarm`/定时开机不可用 |
+
+## s2idle修复与验证（2026-11-29）
+
+本轮补齐设备挂起/恢复、传感器通知、系统计时及显示关屏流程，保留既有
+MT6991显示接管路径和已验证的音量下唤醒源。
+
+| 路径 | 修复及原因 |
+|---|---|
+| Wi-Fi wiphy / PCIe HIF | 对已注册wiphy使用device link和device_move建立父子关系及其子树的DPM顺序；失败/销毁时解除。避免直接改parent后异步PM等待顺序错误，并修正创建失败返回值。PCIe配置诊断改为限速日志，避免重复dump_stack淹没有效记录。 |
+| GPU电源域 | MT8196/MT6991共享MFG配置暂设GENPD_FLAG_ALWAYS_ON；power-control依赖mailbox IRQ，noirq阶段无法可靠完成应答。此为保持供电的保护措施，不代表GPU低功耗已完成。 |
+| SCP所有的I²C通道 | 挂起保留prepared clocks，resume_noirq只恢复adapter标记，不重置/访问SCP控制的寄存器，避免异步恢复SError；其他I²C通道保持原流程。 |
+| SCP sensorhub | 初始化workqueue可冻结；控制命令按sequence/type/command和CRC核对ACK。挂起前停用已启用的LUX_AOD(type78)/PROXIMITY(type8)，再MASK通知；恢复UNMASK、TIMESYNC、ENABLE。失败尝试回滚并拒绝挂起，避免无确认地带着通知源进入睡眠。 |
+| MT6991 cpuidle | 启用CPU_IDLE并注册仅执行WFI的enter_s2idle状态，让框架执行tick_freeze/timekeeping_suspend及恢复。此前无cpuidle回调时用户态已冻结而MONOTONIC仍前进，唤醒后多个systemd服务watchdog立即超时。本轮没有禁用服务watchdog。 |
+| DRM显示 | 恢复drm_master的drm_mode_config_helper_suspend/resume，保存状态、暂停fbdev、关闭输出并恢复；移除早期no-op，解决系统已挂起而屏幕仍亮、留日志。不是仅隐藏日志或把亮度设零。 |
+| 诊断/配置 | DPM恢复watchdog覆盖等待上级设备的阶段，默认不启用，诊断时手动启用；保留pstore末尾日志。配置保留SVE、关闭本机不支持的SME。 |
+
+### 实机验证边界
+
+- x99完整build.sh构建#116；64MiB镜像写入boot_a并全分区回读hash一致，boot_b未改。
+- #116 devices/platform async=1均完整5秒通过；正常systemctl/logind真实挂起timekeeping冻结合计约56.855秒，由音量下IRQ25唤醒。用户确认完全熄屏，恢复桌面/触摸正常；DRM恢复1280×2800@120，Wi-Fi/SSH正常，无本轮Oops/SError/panic。
+- journald/resolved/udevd/timesyncd/snapd五项服务保持active、NRestarts=0。#115曾验证timekeeping冻结1589.950秒，证明长驻留不再使服务watchdog误超时；该结果不能替代#116长驻留/重复稳定性测试。
+- #116受控测试暂时SIGSTOP ccci_mdinit隔离异常基带唤醒，结束已SIGCONT恢复。普通基带运行条件下曾有成功挂起，也曾IRQ288提前醒；正常READY和通信条件尚未联合验收。
+- 当前仅s2idle/freeze；电源键为PMIC轮询，尚不能唤醒。deep、整机待机电流/耗电、完整GPU/ADSP掉电及长期稳定性未完成。
+
+验证镜像：`/a/boot-suspend-display.img`（#116），SHA256
+`3aaaaa05b8d77785b2e85d9c17c70cd8635b2d66ceee7c6faff3b1ca65dd618f`。
+回退镜像：`/a/boot-suspend-cpuidle.img`（#115），SHA256
+`0c3db9d0335ba5515c79e92bb4dd53ba27cdd256dc585f4ca313dfaedf6f296a`。
+这些是本次实机产物的指纹；重新构建后应重新计算，不能照用。
+
+### 基带、ADSP和功放待办及回归要求
+
+**基带**：当前未READY/STOP-START回归的引入版本和根因未定位，按用户要求延期。
+异常循环曾经SCP IRQ288提前唤醒；不是本轮已修复项，也不能归为历史DATA_ACT拒绝。
+以后修CCCI/SCP/CCISM、唤醒IRQ、时钟/电源时可能影响s2idle，不能保证不回归。
+需在ccci_mdinit正常运行、无SIGSTOP隔离下联合验收冷启动/恢复后READY、AT/注册、
+无异常EE/reset/启动循环，并记录实际唤醒源。通信策略允许的唤醒须与异常周期唤醒区分；
+不能永久屏蔽共享SCP IRQ或kill进程来冒充修复。
+
+**ADSP-INFRA**：已见`set_bus_protection val=0xfab80023`（也有`0xfab81823`）、
+`mask=0x400000, (val & mask)=0x0`，随后`Failed to power off domain adsp-infra(-110 0)`。
+待查bus protection确认、运行时访问、时钟及关域顺序；日志不能证明域已掉电。
+实现入口是`drivers/soc/mediatek/mtk-scpsys-mt6991-spm.c`和同目录`mtk-scpsys.c`。
+
+**TFA9873功放**：已见`tfa98xx_adsp_send_calib_values(): load calibration data from device failed.`。
+`sound/soc/codecs/tfa98xx/src/tfa98xx.c`的TFA_NON_DSP_SOLUTION路径按MTPEX/RE25计数，
+未集齐设备数据时打印；待逐功放核对读取、计数和时序。部分host DSP发送代码被注释，
+不能据此直接认定ADSP传输失败。两类错误在#115挂起前和恢复后均出现，首次引入
+版本及两者因果未定；用户报告功能可用不等于校准精度或功耗达标。
+
+后续修复至少复测devices/platform异步、桌面关屏/音量下恢复、超过5分钟驻留和重复
+挂起；核对显示/触摸/Wi-Fi/传感器与声音、MONOTONIC暂停和服务NRestarts无新增。
+音频PM改动还需冷启动播放、停止后的runtime idle和恢复后双声道/音量测试。
+保留本轮SCP-I²C保护、sensorhub握手、cpuidle timekeeping及DRM状态恢复约束。
+
+工作区取证目录（不随内核仓库发布）：
+`/a/mainline/log/suspend-20261129-display-pm/runtime/116-{devices,platform,real}.tar.gz`，
+`/a/mainline/log/suspend-20261129-cpuidle-watchdog/runtime/115-clocks*`。
+项目专题文档为工作区资料，不在此内核仓库：挂起文档§8.30、音频文档§22、
+CCCI FS交接文档顶部回归记录，以及SCP/显示/项目总览均已同步关联问题。
 
 ## 布局
 
