@@ -137,7 +137,8 @@ EXPORT_SYMBOL_GPL(btmtk_fw_get_filename);
 
 static int btmtk_load_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 				  wmt_cmd_sync_func_t wmt_cmd_sync,
-				  u32 dev_id, int bin_index)
+				  u32 dev_id, int bin_index,
+				  int (*post_type3)(struct hci_dev *))
 {
 	static const u32 mt6653_boot_types[] = { 0, 2, 3, 0x80, 0x90, 0x10000 };
 	struct btmtk_hci_wmt_params wmt_params;
@@ -292,6 +293,12 @@ static int btmtk_load_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 			}
 		}
 next_section:
+		if (post_type3 &&
+		    le32_to_cpu(sectionmap->bin_info_spec.sectype) == 3) {
+			err = post_type3(hdev);
+			if (err)
+				goto err_release_fw;
+		}
 		continue;
 	}
 	/* Wait a few moments for firmware activation done */
@@ -306,14 +313,25 @@ err_release_fw:
 int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 			    wmt_cmd_sync_func_t wmt_cmd_sync, u32 dev_id)
 {
-	return btmtk_load_firmware_79xx(hdev, fwname, wmt_cmd_sync, dev_id, -1);
+	return btmtk_load_firmware_79xx(hdev, fwname, wmt_cmd_sync, dev_id, -1,
+					NULL);
 }
 EXPORT_SYMBOL_GPL(btmtk_setup_firmware_79xx);
+
+int btmtk_setup_firmware_6653(struct hci_dev *hdev, const char *fwname,
+			    wmt_cmd_sync_func_t wmt_cmd_sync,
+			    int (*post_type3)(struct hci_dev *))
+{
+	return btmtk_load_firmware_79xx(hdev, fwname, wmt_cmd_sync, 0x6653, -1,
+					post_type3);
+}
+EXPORT_SYMBOL_GPL(btmtk_setup_firmware_6653);
 
 int btmtk_setup_firmware_6653_dynamic(struct hci_dev *hdev, const char *fwname,
 				    wmt_cmd_sync_func_t wmt_cmd_sync, u8 index)
 {
-	return btmtk_load_firmware_79xx(hdev, fwname, wmt_cmd_sync, 0x6653, index);
+	return btmtk_load_firmware_79xx(hdev, fwname, wmt_cmd_sync, 0x6653, index,
+					NULL);
 }
 EXPORT_SYMBOL_GPL(btmtk_setup_firmware_6653_dynamic);
 

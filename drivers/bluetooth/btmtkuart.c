@@ -11,6 +11,7 @@
 #include <linux/unaligned.h>
 #include <linux/atomic.h>
 #include <linux/clk.h>
+#include <linux/etherdevice.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iopoll.h>
@@ -32,6 +33,7 @@
 
 /* connv3 power control for the MT6653 connsys BT (MTK connectivity module) */
 #include "../misc/mediatek/connectivity/conninfra/include/connv3.h"
+#include "../misc/mediatek/connectivity/connfem/include/connfem_api.h"
 
 #define VERSION "0.2"
 
@@ -88,6 +90,9 @@ struct btmtkuart_dev {
 	u8	rom_rx_sample_len;
 	bool rom_query_active;
 	u8 wmt_expected_op;
+	u8 *nvram;
+	u8 *connxo;
+	u8 *tx_power_limit;
 
 	const struct btmtkuart_data *data;
 	struct hci_uart hu;
@@ -108,7 +113,8 @@ static int mtk_hci_wmt_sync(struct hci_dev *hdev,
 	struct btmtk_hci_wmt_cmd *wc;
 	struct btmtk_wmt_hdr *hdr;
 	bool patch_acl = (bdev->data->flags & BTMTKUART_FLAG_CONNAC3) &&
-		wmt_params->op == BTMTK_WMT_PATCH_DWNLD && wmt_params->flag;
+		((wmt_params->op == BTMTK_WMT_PATCH_DWNLD && wmt_params->flag) ||
+		 wmt_params->op == 0x55);
 	int err;
 
 	mutex_lock(&bdev->wmt_lock);
@@ -215,6 +221,16 @@ static int mtk_hci_wmt_sync(struct hci_dev *hdev,
 	}
 
 	switch (wmt_evt->whdr.op) {
+	case 0x19:
+	case 0x55:
+		if (wmt_evt->whdr.dir != 2 || wmt_evt->whdr.flag ||
+		    (wmt_evt->whdr.op == 0x55 &&
+		     (bdev->evt_skb->len < 1 || bdev->evt_skb->data[0] != 1))) {
+			bt_dev_err(hdev, "Calibration WMT op=%02x rejected",
+				   wmt_evt->whdr.op);
+			err = -EIO;
+		}
+		break;
 	case BTMTK_WMT_PATCH_DWNLD:
 		if (wmt_evt->whdr.flag == 2)
 			status = BTMTK_WMT_PATCH_DONE;
@@ -802,6 +818,8 @@ static int btmtkuart_change_baudrate(struct hci_dev *hdev)
 	return 0;
 }
 
+#include "btmtkuart_mt6653.h"
+
 static int btmtkuart_connac3_handshake(struct hci_dev *hdev)
 {
 	struct btmtkuart_dev *bdev = hci_get_drvdata(hdev);
@@ -879,8 +897,14 @@ static int btmtkuart_connac3_handshake(struct hci_dev *hdev)
 	}
 	bt_dev_info(hdev, "UART wakeup done");
 
-	err = btmtk_setup_firmware_79xx(hdev, bdev->data->fwname,
-					mtk_hci_wmt_sync, 0x6653);
+	err = btmtkuart_6653_load_nvram(hdev);
+	if (err)
+		return err;
+	err = btmtkuart_6653_xo(hdev);
+	if (err)
+		return err;
+	err = btmtk_setup_firmware_6653(hdev, bdev->data->fwname,
+					mtk_hci_wmt_sync, btmtkuart_6653_fem);
 	if (err < 0) {
 		bt_dev_err(hdev, "firmware download failed (%d)", err);
 		return err;
@@ -988,6 +1012,12 @@ ignore_setup_fw:
 	}
 
 ignore_func_on:
+	if (bdev->data->flags & BTMTKUART_FLAG_CONNAC3) {
+		err = btmtkuart_6653_apply_nvram(hdev);
+		if (err)
+			return err;
+	}
+
 	/* Apply the low power environment setup */
 	tci_sleep.mode = 0x5;
 	tci_sleep.duration = cpu_to_le16(0x640);

@@ -151,6 +151,15 @@ file /lib/firmware/tfa98xx.cnt $IRFS/firmware/tfa98xx.cnt 0644 0 0
 file /lib/firmware/md1drdi.bin $IRFS/firmware/md1drdi.bin 0644 0 0
 file /init $IRFS/init 0755 0 0
 EOF
+	# These records belong to this handset, not to the shared firmware repo.
+	if [ -d "$IRFS/firmware/mediatek/mt6653" ]; then
+		echo "dir /lib/firmware/mediatek/mt6653 0755 0 0" >> "$IRFS/cpio_list"
+		for record in BT_Addr CONNXO BT_TX_POWER_LIMIT; do
+			if [ -s "$IRFS/firmware/mediatek/mt6653/$record" ]; then
+				echo "file /lib/firmware/mediatek/mt6653/$record $IRFS/firmware/mediatek/mt6653/$record 0600 0 0" >> "$IRFS/cpio_list"
+			fi
+		done
+	fi
 	# Loadable modules, built by the module step below and cached at $K.
 	echo "dir /lib/modules 0755 0 0" >> "$IRFS/cpio_list"
 	for ko in scp.ko ccci_fsm_scp.ko connscp.ko clk-mt6991-drv.ko \

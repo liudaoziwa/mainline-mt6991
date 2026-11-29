@@ -187,6 +187,10 @@ struct btmtk_data {
 typedef int (*wmt_cmd_sync_func_t)(struct hci_dev *,
 				   struct btmtk_hci_wmt_params *);
 
+int btmtk_setup_firmware_6653(struct hci_dev *hdev, const char *fwname,
+			    wmt_cmd_sync_func_t wmt_cmd_sync,
+			    int (*post_type3)(struct hci_dev *));
+
 int btmtk_setup_firmware_6653_dynamic(struct hci_dev *hdev, const char *fwname,
 				    wmt_cmd_sync_func_t wmt_cmd_sync, u8 index);
 
