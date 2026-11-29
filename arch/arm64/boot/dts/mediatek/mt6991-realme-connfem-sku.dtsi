@@ -50,15 +50,17 @@
 				<&a_wf1_qm45655>;
 
 			layout-spdt =
-				<&spdt_g_bt1_antswap>;
+				<&spdt_g_bt1_antswap>,
+				<&spdt_a_wf0_antswap>;
 
 			common {
 				flags {
-					fe-ant-cnt = [85];
+					/* RMX6688 project 24618 OEM SKU. */
+					fe-ant-cnt = [86];
 					fe-conn-dpdt-sp3t = [80];
 					fe-conn-spdt = [90];
 					fe-bt-wf-usage = [80];
-					fe-conn-spdt-2 = [80];
+					fe-conn-spdt-2 = [90];
 				};
 			};
 
