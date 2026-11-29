@@ -745,18 +745,19 @@
 		 * vendor driver only pulses RESETN with the supplies already on.
 		 */
 		/*
-		 * MT6685 DCXO BBCK5 (SID 9, reg 0x79e bit2): the external
+		 * MT6685 DCXO BBCK5 (SID 9, reg 0x79e): the external
 		 * buffer that feeds the 26M clock into the MT6681 codec.
 		 * The codec driver calls this via mt6685_set_dcxo() on
 		 * Android (CONFIG_MT6685_AUDCLK); we do not have the MT6685
 		 * MFD, so raise it once at boot like the other early rails.
-		 * Vendor value read on the device: 0xa9 -> 0xad.
+		 * Select software mode before enabling; EN_BB ignores EN_M.
 		 */
 		codec-dcxo {
 			mediatek,bus = <&pmif1>;
 			mediatek,usid = <0x09>;
-			mediatek,state = <0x79e 0x00000004 0x00000004>;
-			mediatek,steps = <0x79e 0x00000004 0x00000004 0>;
+			mediatek,state = <0x79e 0x00000007 0x00000004>;
+			mediatek,steps = <0x79e 0x00000003 0x00000000 0>,
+					  <0x79e 0x00000004 0x00000004 400>;
 		};
 
 		amp-vaud18 {
