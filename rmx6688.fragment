@@ -280,14 +280,10 @@ CONFIG_SPI_MASTER=y
 CONFIG_SPI_MT65XX=y
 CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_SPI=y
 
-# --- CPU features (IFUNC/SIGILL workaround) --------------------------------
-# The glibc IFUNC dispatchers select SVE-optimized code paths based on
-# HWCAP, but the mainline kernel does not properly set up CPACR_EL1.ZEN
-# for userspace SVE access on this SoC.  Disable SVE/SME in the kernel
-# so HWCAP bits are not advertised, preventing glibc from choosing those
-# code paths and crashing with SIGILL.
+# --- CPU features (SVE enabled; SME unsupported) ----------------------------
+# MT6991 supports SVE but does not support SME.
 CONFIG_ARM64_SVE=y
-CONFIG_ARM64_SME=y
+# CONFIG_ARM64_SME is not set
 
 # --- CMA (Contiguous Memory Allocator) ------------------------------------
 # DRM dumb buffer allocation needs CMA.  Default is 32 MiB which is too
@@ -425,6 +421,27 @@ CONFIG_INPUT_MT6363_SPMI_KEYS=y
 # PM_DEBUG exposes /sys/power/pm_test to bisect a hanging suspend.
 CONFIG_PM_DEBUG=y
 CONFIG_PM_SLEEP_DEBUG=y
+CONFIG_CPU_IDLE=y
+CONFIG_ARM_MT6991_CPUIDLE=y
+
+# Enable only for an armed diagnostic run through pm.dpm_watchdog_enabled.
+CONFIG_EXPERT=y
+CONFIG_NAMESPACES=y
+CONFIG_UTS_NS=y
+CONFIG_TIME_NS=y
+CONFIG_IPC_NS=y
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_RFKILL_INPUT=y
+CONFIG_MEDIA_SUPPORT_FILTER=y
+CONFIG_MEDIA_SUBDRV_AUTOSELECT=y
+CONFIG_DEBUG_MEMORY_INIT=y
+CONFIG_DPM_WATCHDOG=y
+# CONFIG_DPM_WATCHDOG_ENABLED is not set
+CONFIG_DPM_WATCHDOG_TIMEOUT=30
+CONFIG_DPM_WATCHDOG_WARNING_TIMEOUT=20
+CONFIG_PSTORE_DEFAULT_KMSG_BYTES=65536
 
 # --- Audio: MT6991 AFE -----------------------------------------------------
 # MT6991 shares the MT8196 AFE register layout, so the mainline mt8196 AFE

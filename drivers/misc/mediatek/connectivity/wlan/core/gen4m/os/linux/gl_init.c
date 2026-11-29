@@ -5290,10 +5290,6 @@ static void wlanDestroyAllWdev(void)
 
 	/* unregister & free wiphy */
 	if (wiphy) {
-		/* set_wiphy_dev(wiphy, NULL): set the wiphy->dev->parent = NULL
-		 * The trunk-ce1 does this, but the trunk seems not.
-		 */
-		/* set_wiphy_dev(wiphy, NULL); */
 		wiphy_unregister(wiphy);
 		wiphy_free(wiphy);
 	}
@@ -5402,6 +5398,50 @@ static struct lock_class_key rMutexKey[MUTEX_NUM];
 #if CFG_SUPPORT_RX_PAGE_POOL
 static struct lock_class_key rMutexPagePoolKey[PAGE_POOL_NUM];
 #endif
+
+static int wlanAttachWiphy(struct wiphy *wiphy, struct device *parent)
+{
+	struct device_link *link;
+	int ret;
+
+	if (!parent)
+		return -ENODEV;
+	if (wiphy->dev.parent == parent)
+		return 0;
+	if (wiphy->dev.parent)
+		return -EBUSY;
+
+	/* Reorder the registered wiphy and its rfkill children after the HIF. */
+	link = device_link_add(&wiphy->dev, parent, DL_FLAG_STATELESS);
+	if (!link)
+		return -EINVAL;
+
+	/* Keep the subtree order established by device_link_add(). */
+	ret = device_move(&wiphy->dev, parent, DPM_ORDER_NONE);
+	if (ret)
+		device_link_del(link);
+
+	return ret;
+}
+
+static void wlanDetachWiphy(struct wiphy *wiphy)
+{
+	struct device *parent = get_device(wiphy->dev.parent);
+	int ret;
+
+	if (!parent)
+		return;
+
+	ret = device_move(&wiphy->dev, NULL, DPM_ORDER_NONE);
+	if (ret)
+		dev_err(&wiphy->dev, "Failed to detach wiphy from HIF: %d\n",
+			ret);
+	else
+		device_link_remove(&wiphy->dev, parent);
+
+	put_device(parent);
+}
+
 struct wireless_dev *wlanNetCreate(void *pvData,
 		void *pvDriverData)
 {
@@ -5409,8 +5449,9 @@ struct wireless_dev *wlanNetCreate(void *pvData,
 	struct GLUE_INFO *prGlueInfo = NULL;
 	struct ADAPTER *prAdapter = NULL;
 	uint32_t i;
-	void *pvDev;
+	void *pvDev = NULL;
 	struct device *prDev;
+	int ret;
 	struct NETDEV_PRIVATE_GLUE_INFO *prNetDevPrivate =
 		(struct NETDEV_PRIVATE_GLUE_INFO *) NULL;
 	struct mt66xx_chip_info *prChipInfo;
@@ -5452,13 +5493,12 @@ struct wireless_dev *wlanNetCreate(void *pvData,
 
 	/* 4 <1.3> co-relate wiphy & prDev */
 	glGetDev(pvData, &pvDev);
-	if (!pvDev)
-		DBGLOG(INIT, ERROR, "unable to get struct dev for wlan\n");
 	prDev = (struct device *)pvDev;
-	/* Some kernel API (ex: cfg80211_get_drvinfo) will use wiphy_dev().
-	 * Without set_wiphy_dev(prWdev->wiphy, prDev), those API will crash.
-	 */
-	set_wiphy_dev(prWdev->wiphy, prDev);
+	ret = wlanAttachWiphy(prWdev->wiphy, prDev);
+	if (ret) {
+		DBGLOG(INIT, ERROR, "Failed to attach wiphy to HIF: %d\n", ret);
+		return NULL;
+	}
 
 	/* 4 <2> Create Glue structure */
 	WIPHY_PRIV(prWdev->wiphy, prGlueInfo);
@@ -5472,6 +5512,7 @@ struct wireless_dev *wlanNetCreate(void *pvData,
 		DBGLOG(INIT, ERROR,
 		       "Allocating memory to adapter failed\n");
 		glClearHifInfo(prGlueInfo);
+		wlanDetachWiphy(prWdev->wiphy);
 		return NULL;
 	}
 
@@ -5670,9 +5711,11 @@ netcreate_err:
 		wlanAdapterDestroy(prAdapter);
 		prAdapter = NULL;
 	}
+	prGlueInfo->prAdapter = NULL;
 	prGlueInfo->prDevHandler = NULL;
+	wlanDetachWiphy(prWdev->wiphy);
 
-	return prWdev;
+	return NULL;
 }				/* end of wlanNetCreate() */
 
 /*----------------------------------------------------------------------------*/
@@ -5709,17 +5752,7 @@ void wlanNetDestroy(struct wireless_dev *prWdev)
 	skb_queue_purge(&(prGlueInfo->rCoreDumpSkbQueue));
 #endif
 
-	/* prWdev: base AIS dev
-	 * Because the interface dev (ex: usb_device) would be free
-	 * after un-plug event. Should set the wiphy->dev->parent which
-	 * pointer to the interface dev to NULL. Otherwise, the corresponding
-	 * system operation (poweroff, suspend) might reference it.
-	 * set_wiphy_dev(wiphy, NULL): set the wiphy->dev->parent = NULL
-	 * The set_wiphy_dev(prWdev->wiphy, prDev) is done in wlanNetCreate.
-	 * But that is after wiphy_register, and will cause exception in
-	 * wiphy_unregister(), if do not set_wiphy_dev(wiphy, NULL).
-	 */
-	set_wiphy_dev(prWdev->wiphy, NULL);
+	wlanDetachWiphy(prWdev->wiphy);
 
 	/* destroy kal OS timer */
 	kalCancelTimer(prGlueInfo);

@@ -3,24 +3,21 @@
  * SCP sensorhub probe for the MT6991 (RMX6688) mainline port.
  *
  * The stock scp.img firmware contains the MTK/OPLUS sensorhub middleware
- * and the bmi2xy / tcs3720 / akm sensor drivers.  This module exercises
- * that middleware over the scp.ko IPI channels:
+ * and the bmi2xy / tcs3720 / akm sensor drivers.  This module connects the
+ * firmware sensor streams to Linux IIO over the scp.ko IPI channels:
  *
  *   1. registers IPI_IN_SENSOR_CTRL (30) and IPI_IN_SENSOR_NOTIFY (32)
  *   2. on the scp.ko ready event sends SENS_COMM_NOTIFY_READY_CMD on
  *      IPI_OUT_SENSOR_NOTIFY (31), exactly like the vendor ready.c
  *   3. once the firmware reports its own READY, configures the DRAM
- *      share-memory rings and sends SENS_COMM_CTRL_SHARE_MEMORY_CMD.
- *      Which rings are announced is controlled by the shm_mask module
- *      parameter (bit per payload_type table entry).  The firmware
- *      asserts as soon as it tries to push data with no ring configured,
- *      so the default announces only the data ring (bit 0) - the minimal
- *      set needed for accelerometer samples.
- *   4. sends a TIMESYNC, then enables the accelerometer via
- *      SENS_COMM_CTRL_ENABLE_CMD with the stock batch config
- *   5. on every DATA notify reads the sensor records out of the data
- *      ring (write_position) and prints the first few plus every 200th
- *   6. 30 s later disables the accelerometer again
+ *      share-memory rings selected by shm_mask (data, super-data, and list
+ *      by default) and sends SENS_COMM_CTRL_SHARE_MEMORY_CMD.
+ *   4. sends a TIMESYNC, enables the firmware sensors, and exposes their
+ *      samples through IIO devices.
+ *   5. processes data notifications from the shared-memory rings; debug
+ *      logging is controlled by the debug module parameter.
+ *   6. test_window_s optionally disables the accelerometer after a test
+ *      interval; its default value of zero keeps streaming enabled.
  *
  * Firmware logging uses the stock SCP logger protocol (vendor rv/scp_logger.c):
  * the AP initialises the DRAM log control block (SCP_A_LOGGER_MEM_ID), sends
@@ -44,8 +41,11 @@
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/notifier.h>
+#include <linux/completion.h>
+#include <linux/suspend.h>
 #include <linux/atomic.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/delay.h>
 #include <linux/workqueue.h>
 #include <linux/ktime.h>
@@ -68,6 +68,8 @@
 enum {
 	SENS_COMM_CTRL_DISABLE_CMD = 0,
 	SENS_COMM_CTRL_ENABLE_CMD = 1,
+	SENS_COMM_CTRL_MASK_NOTIFY_CMD = 8,
+	SENS_COMM_CTRL_UNMASK_NOTIFY_CMD = 9,
 	SENS_COMM_CTRL_TIMESYNC_CMD = 10,
 	SENS_COMM_CTRL_SHARE_MEMORY_CMD = 11,
 	SENS_COMM_NOTIFY_DATA_CMD = 0,
@@ -329,8 +331,18 @@ static bool logger_info_valid;
 static u8 tx_sequence;
 static bool platform_ready;
 static bool sensor_ready;
+static bool sensor_configured;
+static bool notifications_masked;
+static bool lux_aod_restore_needed;
+static bool lux_aod_enabled;
+static bool proximity_enabled;
+static bool proximity_restore_needed;
 static DEFINE_MUTEX(tx_lock);
-static atomic_t ctrl_acks = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(ctrl_ack_lock);
+static DECLARE_COMPLETION(ctrl_ack_done);
+static struct sensor_comm_ack ctrl_expected;
+static bool ctrl_waiting;
+static int ctrl_ack_result;
 static atomic_t notify_count = ATOMIC_INIT(0);
 static atomic_t data_notify_count = ATOMIC_INIT(0);
 static atomic_t super_notify_count = ATOMIC_INIT(0);
@@ -738,16 +750,26 @@ static int sensorhub_probe_ctrl_handler(unsigned int id, void *prdata,
 		void *data, unsigned int len)
 {
 	struct sensor_comm_ack *ack = data;
+	unsigned long flags;
 	u8 crc;
 
-	atomic_inc(&ctrl_acks);
 	if (len >= offsetof(typeof(*ack), crc8) + 1) {
 		crc = tiny_crc8((u8 *)ack, offsetof(typeof(*ack), crc8));
-		last_ack_ret = ack->ret_val;
 		pr_info("ctrl ack seq=%u type=%u cmd=%u ret=%d crc=%u/%u%s\n",
 			ack->sequence, ack->sensor_type, ack->command,
 			ack->ret_val, ack->crc8, crc,
 			ack->crc8 == crc ? "" : " BAD");
+		spin_lock_irqsave(&ctrl_ack_lock, flags);
+		if (ctrl_waiting && ack->sequence == ctrl_expected.sequence &&
+		    ack->sensor_type == ctrl_expected.sensor_type &&
+		    ack->command == ctrl_expected.command) {
+			last_ack_ret = ack->ret_val;
+			ctrl_ack_result = ack->crc8 != crc ? -EBADMSG :
+				ack->ret_val < 0 ? -EREMOTEIO : 1;
+			ctrl_waiting = false;
+			complete(&ctrl_ack_done);
+		}
+		spin_unlock_irqrestore(&ctrl_ack_lock, flags);
 	} else {
 		pr_info("ctrl ack ipi=%u len=%u\n", id, len);
 		print_hex_dump(KERN_INFO, "ctrl ack: ", DUMP_PREFIX_OFFSET,
@@ -1081,15 +1103,16 @@ static int sensorhub_probe_request_sensor_list(void)
 }
 
 /*
- * Send one control frame and wait 100 ms for the ack.  Returns 1 if an
- * ack arrived, 0 if none, negated errno if the IPI send itself failed.
+ * Serialize the entire transaction so a late or unrelated ACK cannot
+ * complete a different command. Returns 1 on success or a negative errno.
  */
 static int sensorhub_probe_ctrl_xfer(u8 sensor_type, u8 command,
 		const void *payload, u8 payload_len)
 {
 	struct sensor_comm_ctrl *ctrl;
 	size_t size = sizeof(*ctrl) + payload_len;
-	int ret = -EINVAL, i, acks_before;
+	unsigned long flags;
+	int ret = -EINVAL, i;
 
 	ctrl = kzalloc(size, GFP_KERNEL);
 	if (!ctrl)
@@ -1103,8 +1126,15 @@ static int sensorhub_probe_ctrl_xfer(u8 sensor_type, u8 command,
 	if (payload_len)
 		memcpy(ctrl->data, payload, payload_len);
 	ctrl->crc8 = tiny_crc8((u8 *)ctrl, offsetof(typeof(*ctrl), crc8));
+	spin_lock_irqsave(&ctrl_ack_lock, flags);
+	reinit_completion(&ctrl_ack_done);
+	ctrl_expected.sequence = ctrl->sequence;
+	ctrl_expected.sensor_type = sensor_type;
+	ctrl_expected.command = command;
+	ctrl_ack_result = -ETIMEDOUT;
+	ctrl_waiting = true;
 	last_ack_ret = -1000;
-	acks_before = atomic_read(&ctrl_acks);
+	spin_unlock_irqrestore(&ctrl_ack_lock, flags);
 	for (i = 0; i < 3; i++) {
 		ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SENSOR_CTRL, 0, ctrl,
 				   DIV_ROUND_UP(size, MBOX_SLOT_SIZE), 0);
@@ -1113,17 +1143,19 @@ static int sensorhub_probe_ctrl_xfer(u8 sensor_type, u8 command,
 		pr_warn("ctrl cmd %u send failed %d (try %d)\n", command, ret, i);
 		usleep_range(1000, 2000);
 	}
+	if (ret >= 0)
+		wait_for_completion_timeout(&ctrl_ack_done, msecs_to_jiffies(250));
+	spin_lock_irqsave(&ctrl_ack_lock, flags);
+	ctrl_waiting = false;
+	if (ret >= 0)
+		ret = ctrl_ack_result;
+	spin_unlock_irqrestore(&ctrl_ack_lock, flags);
 	mutex_unlock(&tx_lock);
 	kfree(ctrl);
 	if (ret < 0)
-		return ret;
-
-	msleep(250);
-	if (atomic_read(&ctrl_acks) > acks_before)
-		return 1;
-	pr_warn("ctrl cmd %u (type %u): no ack within 250 ms\n",
-		command, sensor_type);
-	return 0;
+		pr_warn("ctrl cmd %u (type %u) failed: %d\n",
+			command, sensor_type, ret);
+	return ret;
 }
 
 static int sensorhub_probe_shm_setup(void)
@@ -1239,15 +1271,12 @@ static int sensorhub_probe_send_share_mem(void)
 	return 0;
 }
 
-static void sensorhub_probe_phase2_fn(struct work_struct *work)
+static int sensorhub_probe_timesync(void)
 {
 	struct sensor_comm_timesync ts;
-	struct sensor_comm_batch batch;
 	struct timespec64 real;
 	struct rtc_time tm;
 	int ret;
-
-	pr_info("starting accelerometer (timesync + enable)\n");
 	ts.host_timestamp = ktime_get_boottime_ns();
 	ts.host_archcounter = __arch_counter_get_cntvct();
 	ts.sched_clock = sched_clock();
@@ -1265,6 +1294,16 @@ static void sensorhub_probe_phase2_fn(struct work_struct *work)
 					&ts, sizeof(ts));
 	if (ret != 1)
 		pr_warn("timesync not acked (%d)\n", ret);
+	return ret;
+}
+
+static void sensorhub_probe_phase2_fn(struct work_struct *work)
+{
+	struct sensor_comm_batch batch;
+	int ret;
+
+	pr_info("starting accelerometer (timesync + enable)\n");
+	sensorhub_probe_timesync();
 
 	batch.delay = 20000000;
 	batch.latency = 20000000;
@@ -1306,9 +1345,10 @@ static void sensorhub_probe_phase2_fn(struct work_struct *work)
 	ret = sensorhub_probe_ctrl_xfer(SENSOR_TYPE_PROXIMITY,
 					SENS_COMM_CTRL_ENABLE_CMD,
 					&batch, sizeof(batch));
-	if (ret == 1)
+	if (ret == 1) {
+		WRITE_ONCE(proximity_enabled, true);
 		pr_info("prox enabled (ret=%d), streaming\n", last_ack_ret);
-	else
+	} else
 		pr_warn("prox enable not acked (%d)\n", ret);
 
 	ret = sensorhub_probe_ctrl_xfer(SENSOR_TYPE_CCT,
@@ -1322,15 +1362,135 @@ static void sensorhub_probe_phase2_fn(struct work_struct *work)
 	ret = sensorhub_probe_ctrl_xfer(SENSOR_TYPE_LUX_AOD,
 					SENS_COMM_CTRL_ENABLE_CMD,
 					&batch, sizeof(batch));
-	if (ret == 1)
+	if (ret == 1) {
+		WRITE_ONCE(lux_aod_enabled, true);
 		pr_info("lux_aod enabled (ret=%d), streaming\n", last_ack_ret);
-	else
+	} else
 		pr_warn("lux_aod enable not acked (%d)\n", ret);
 
 	if (test_window_s)
 		queue_delayed_work(probe_wq, &disable_accel_work,
 				   msecs_to_jiffies(test_window_s * 1000));
+	WRITE_ONCE(sensor_configured, true);
 }
+
+static int sensorhub_probe_notify_mask(bool mask)
+{
+	int ret;
+
+	ret = sensorhub_probe_ctrl_xfer(SENSOR_TYPE_INVALID,
+		mask ? SENS_COMM_CTRL_MASK_NOTIFY_CMD :
+		       SENS_COMM_CTRL_UNMASK_NOTIFY_CMD, NULL, 0);
+	if (ret == 1) {
+		pr_info("PM sensor notifications %s\n", mask ? "masked" : "unmasked");
+		return 0;
+	}
+	return ret;
+}
+
+static int sensorhub_probe_pm_sensor(u8 type, bool enable)
+{
+	struct sensor_comm_batch batch = {
+		.delay = 200000000,
+		.latency = 200000000,
+	};
+	int ret;
+
+	ret = sensorhub_probe_ctrl_xfer(type,
+		enable ? SENS_COMM_CTRL_ENABLE_CMD : SENS_COMM_CTRL_DISABLE_CMD,
+		enable ? &batch : NULL, enable ? sizeof(batch) : 0);
+	if (ret == 1) {
+		pr_info("PM sensor type=%u %s\n", type, enable ? "enabled" : "disabled");
+		return 0;
+	}
+	return ret;
+}
+
+static void sensorhub_probe_pm_restore(void)
+{
+	int ret;
+
+	if (!READ_ONCE(platform_ready)) {
+		/* SCP initialization restores the streaming configuration. */
+		notifications_masked = false;
+		lux_aod_restore_needed = false;
+		proximity_restore_needed = false;
+		return;
+	}
+	if (notifications_masked) {
+		ret = sensorhub_probe_notify_mask(false);
+		if (ret)
+			pr_err("PM unmask failed: %d\n", ret);
+		else {
+			notifications_masked = false;
+			sensorhub_probe_timesync();
+		}
+	}
+	if (lux_aod_restore_needed) {
+		ret = sensorhub_probe_pm_sensor(SENSOR_TYPE_LUX_AOD, true);
+		if (ret)
+			pr_err("PM lux_aod restore failed: %d\n", ret);
+		else
+			lux_aod_restore_needed = false;
+	}
+	if (proximity_restore_needed) {
+		ret = sensorhub_probe_pm_sensor(SENSOR_TYPE_PROXIMITY, true);
+		if (ret)
+			pr_err("PM proximity restore failed: %d\n", ret);
+		else
+			proximity_restore_needed = false;
+	}
+}
+
+static int sensorhub_probe_pm_notifier(struct notifier_block *nb,
+		unsigned long event, void *unused)
+{
+	int ret;
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		flush_workqueue(probe_wq);
+		if (!READ_ONCE(platform_ready) || !READ_ONCE(sensor_configured)) {
+			pr_warn("PM sensor initialization incomplete, refusing suspend\n");
+			return notifier_from_errno(-EBUSY);
+		}
+		/* A lost ACK can still leave the firmware changed. */
+		lux_aod_restore_needed = READ_ONCE(lux_aod_enabled);
+		ret = lux_aod_restore_needed ?
+			sensorhub_probe_pm_sensor(SENSOR_TYPE_LUX_AOD, false) : 0;
+		if (ret) {
+			pr_err("PM lux_aod disable failed: %d, refusing suspend\n", ret);
+			sensorhub_probe_pm_restore();
+			return notifier_from_errno(ret);
+		}
+		proximity_restore_needed = READ_ONCE(proximity_enabled);
+		ret = proximity_restore_needed ?
+			sensorhub_probe_pm_sensor(SENSOR_TYPE_PROXIMITY, false) : 0;
+		if (ret) {
+			pr_err("PM proximity disable failed: %d, refusing suspend\n", ret);
+			sensorhub_probe_pm_restore();
+			return notifier_from_errno(ret);
+		}
+		notifications_masked = true;
+		ret = sensorhub_probe_notify_mask(true);
+		if (ret) {
+			pr_err("PM mask failed: %d, refusing suspend\n", ret);
+			sensorhub_probe_pm_restore();
+			return notifier_from_errno(ret);
+		}
+		break;
+	case PM_POST_SUSPEND:
+		sensorhub_probe_pm_restore();
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block sensorhub_probe_pm_nb = {
+	.notifier_call = sensorhub_probe_pm_notifier,
+};
 
 static void sensorhub_probe_work_fn(struct work_struct *work)
 {
@@ -1763,6 +1923,9 @@ static int sensorhub_probe_scp_notifier(struct notifier_block *nb,
 		unsigned long event, void *p)
 {
 	if (event == SCP_EVENT_READY) {
+		WRITE_ONCE(sensor_configured, false);
+		WRITE_ONCE(lux_aod_enabled, false);
+		WRITE_ONCE(proximity_enabled, false);
 		platform_ready = true;
 		pr_info("SCP platform ready (is_scp_ready=%u), handshaking\n",
 			is_scp_ready(SCP_A_ID));
@@ -1771,6 +1934,9 @@ static int sensorhub_probe_scp_notifier(struct notifier_block *nb,
 		queue_delayed_work(probe_wq, &probe_work,
 				   msecs_to_jiffies(15000));
 	} else if (event == SCP_EVENT_STOP) {
+		WRITE_ONCE(sensor_configured, false);
+		WRITE_ONCE(lux_aod_enabled, false);
+		WRITE_ONCE(proximity_enabled, false);
 		platform_ready = false;
 		sensor_ready = false;
 		data_rp = 0;
@@ -1792,7 +1958,8 @@ static int __init sensorhub_probe_init(void)
 {
 	int ret;
 
-	probe_wq = alloc_ordered_workqueue("sensorhub_probe", WQ_MEM_RECLAIM);
+	probe_wq = alloc_ordered_workqueue("sensorhub_probe",
+					 WQ_MEM_RECLAIM | WQ_FREEZABLE);
 	if (!probe_wq)
 		return -ENOMEM;
 	INIT_DELAYED_WORK(&probe_work, sensorhub_probe_work_fn);
@@ -1839,11 +2006,22 @@ static int __init sensorhub_probe_init(void)
 	}
 
 	scp_A_register_notify(&sensorhub_probe_scp_nb);
+	ret = register_pm_notifier(&sensorhub_probe_pm_nb);
+	if (ret)
+		goto err_scp_notifier;
 	pr_info("loaded, listening on ipi %d/%d/%d (shm_mask 0x%x)\n",
 		IPI_IN_SENSOR_CTRL, IPI_IN_SENSOR_NOTIFY, IPI_IN_LOGGER_CTRL,
 		shm_mask);
 	return 0;
 
+err_scp_notifier:
+	scp_A_unregister_notify(&sensorhub_probe_scp_nb);
+	cancel_delayed_work_sync(&probe_work);
+	cancel_delayed_work_sync(&phase2_work);
+	cancel_delayed_work_sync(&disable_accel_work);
+	cancel_work_sync(&logger_notify_work);
+	cancel_delayed_work_sync(&fwlog_dump_work);
+	platform_device_unregister(sensorhub_probe_iio_pdev);
 err_driver:
 	platform_driver_unregister(&sensorhub_probe_iio_driver);
 err_logger:
@@ -1859,6 +2037,7 @@ err_wq:
 
 static void __exit sensorhub_probe_exit(void)
 {
+	unregister_pm_notifier(&sensorhub_probe_pm_nb);
 	scp_A_unregister_notify(&sensorhub_probe_scp_nb);
 	cancel_delayed_work_sync(&probe_work);
 	cancel_delayed_work_sync(&phase2_work);

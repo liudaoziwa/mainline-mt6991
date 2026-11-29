@@ -301,6 +301,7 @@ struct mtk_mfg_variant {
 	unsigned int turbo_below;
 	/** @stack_dvfs: use the shader stack table and clock for devfreq */
 	bool stack_dvfs;
+	bool keep_powered;
 	int (*init)(struct mtk_mfg *mfg);
 };
 
@@ -808,6 +809,7 @@ static const struct mtk_mfg_variant mtk_mfg_mt6991_variant = {
 	.num_regulators = ARRAY_SIZE(mtk_mfg_mt8196_regulators),
 	.turbo_below = 7,
 	.stack_dvfs = true,
+	.keep_powered = true,
 	.init = mtk_mfg_mt8196_init,
 };
 
@@ -1191,6 +1193,9 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 	mfg->pd.power_on = mtk_mfg_power_on;
 	mfg->pd.set_performance_state = mtk_mfg_set_performance;
 	mfg->pd.flags = GENPD_FLAG_OPP_TABLE_FW;
+	/* Power-control replies require mailbox IRQs, unavailable in noirq. */
+	if (data->keep_powered)
+		mfg->pd.flags |= GENPD_FLAG_ALWAYS_ON;
 
 	ret = pm_genpd_init(&mfg->pd, NULL, false);
 	if (ret)

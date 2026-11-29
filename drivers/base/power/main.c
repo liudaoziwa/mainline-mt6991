@@ -1120,6 +1120,8 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
 	TRACE_DEVICE(dev);
 	TRACE_RESUME(0);
 
+	dpm_watchdog_set(&wd, dev);
+
 	if (dev->power.syscore)
 		goto Complete;
 
@@ -1144,7 +1146,6 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
 	if (!dpm_wait_for_superior(dev, async))
 		goto Complete;
 
-	dpm_watchdog_set(&wd, dev);
 	device_lock(dev);
 
 	/*
@@ -1192,9 +1193,9 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
 	error = dpm_run_callback(callback, dev, state, info);
 
 	device_unlock(dev);
-	dpm_watchdog_clear(&wd);
 
  Complete:
+	dpm_watchdog_clear(&wd);
 	complete_all(&dev->power.completion);
 
 	TRACE_RESUME(error);

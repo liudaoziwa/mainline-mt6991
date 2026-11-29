@@ -456,9 +456,8 @@ static int mtk_pcie_config_read(struct pci_bus *bus, unsigned int devfn,
 		return 0;
 
 	if (port->dump_cfg && bus->number) {
-		dev_info(port->dev, "Dump config access, bus:%#x,devfn:%#x, where:%#x, size:%#x\n",
+		dev_info_ratelimited(port->dev, "Dump config access, bus:%#x,devfn:%#x, where:%#x, size:%#x\n",
 			 bus->number, devfn, where, size);
-		dump_stack();
 	}
 
 	mtk_pcie_config_tlp_header(bus, devfn, where, size);
@@ -504,9 +503,8 @@ static int mtk_pcie_config_write(struct pci_bus *bus, unsigned int devfn,
 		return 0;
 
 	if (port->dump_cfg && bus->number) {
-		dev_info(port->dev, "Dump config access, bus:%#x,devfn:%#x, where:%#x, size:%#x, val:%#x\n",
+		dev_info_ratelimited(port->dev, "Dump config access, bus:%#x,devfn:%#x, where:%#x, size:%#x, val:%#x\n",
 			 bus->number, devfn, where, size, val);
-		dump_stack();
 	}
 
 	mtk_pcie_config_tlp_header(bus, devfn, where, size);

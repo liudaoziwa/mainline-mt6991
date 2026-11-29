@@ -2045,7 +2045,8 @@ static int mtk_i2c_suspend_noirq(struct device *dev)
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
 
 	i2c_mark_adapter_suspended(&i2c->adap);
-	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+	if (!i2c->is_scp_channel)
+		clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
 
 	return 0;
 }
@@ -2054,6 +2055,12 @@ static int mtk_i2c_resume_noirq(struct device *dev)
 {
 	int ret;
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+
+	/* The SCP owns this channel's state and may still be asleep. */
+	if (i2c->is_scp_channel) {
+		i2c_mark_adapter_resumed(&i2c->adap);
+		return 0;
+	}
 
 	ret = clk_bulk_prepare_enable(I2C_MT65XX_CLK_MAX, i2c->clocks);
 	if (ret) {

@@ -2,6 +2,15 @@
 #
 # ARM CPU Idle drivers
 #
+config ARM_MT6991_CPUIDLE
+	bool "MediaTek MT6991 WFI CPU idle driver"
+	depends on ARM64 && ARCH_MEDIATEK && OF
+	help
+	  Register WFI idle states on MT6991, including a suspend-to-idle
+	  callback so the CPU idle core can freeze ticks and timekeeping.
+	  The same WFI instruction is used for normal idle and system sleep.
+	  This does not request any PSCI CPU or cluster power-down state.
+
 config ARM_CPUIDLE
 	bool "Generic ARM CPU idle Driver"
 	depends on ARM

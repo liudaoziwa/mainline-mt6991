@@ -1304,20 +1304,25 @@ static void mtk_drm_shutdown(struct platform_device *pdev)
 
 static int mtk_drm_sys_prepare(struct device *dev)
 {
-	/*
-	 * Bring-up: drm_mode_config_helper_suspend() -> atomic "disable all
-	 * CRTCs" commit hangs on this port's EXDMA/blender pipeline, which
-	 * leaves the panel black while the SoC is stuck in device suspend.
-	 * Skip display system-suspend so the rest of the system can reach
-	 * s2idle (the panel simply stays lit).  Re-enable once the display
-	 * pipeline's system suspend is made self-contained.
-	 */
+	struct mtk_drm_private *private = dev_get_drvdata(dev);
+
+	if (private->drm_master)
+		return drm_mode_config_helper_suspend(private->drm);
+
 	return 0;
 }
 
 static void mtk_drm_sys_complete(struct device *dev)
 {
-	/* Mirrors mtk_drm_sys_prepare(): nothing was suspended. */
+	struct mtk_drm_private *private = dev_get_drvdata(dev);
+	int ret;
+
+	if (!private->drm_master)
+		return;
+
+	ret = drm_mode_config_helper_resume(private->drm);
+	if (ret)
+		dev_err(dev, "Failed to resume display: %d\n", ret);
 }
 
 static const struct dev_pm_ops mtk_drm_pm_ops = {
