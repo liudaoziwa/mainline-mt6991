@@ -1,6 +1,6 @@
 # RMX6688 (realme GT7 / Dimensity 9400+ / MT6991) mainline bring-up
 
-> 状态更新：2026-11-29，Linux 7.3.5，当前镜像#122（内置双麦克风修复，用户已确认录音、播放正常）；蓝牙验收/回退基线#120，s2idle基本功能基线#116、提交源码重建验收#117，#122音频联合回归已通过。
+> 状态更新：2026-11-29，Linux 7.3.5，当前镜像#124（MT6685 RTC读写/重启保时已通；#122双麦克风修复保留）；蓝牙验收/回退基线#120，s2idle基本功能基线#116、提交源码重建验收#117，#122音频联合回归已通过。
 > **s2idle基本功能已完成**：完全熄屏、音量下唤醒、桌面/触摸及Wi-Fi恢复。
 > 长期稳定性、整机功耗、电源键唤醒与deep仍待完成；基带未READY回归和ADSP/功放错误见下方“s2idle修复与验证”。
 
@@ -23,6 +23,7 @@
 | WiFi | MT6653 (connv3, PCIe HIF):扫描/认证/关联/WPA2 四次握手/联网全部正常;conninfra+connadp+connfem+gen4m+PCIe 全量内建。**日志降噪**:`.is_en_sw_emi_read=FALSE` 关掉那条永不回 MSI 的 CB-DMA debug 读(`halMbuRead` 1698→0、EMI MPU 告警 18→0),`kalIsNoMmioReadReason` 不再成立 ⇒ debug dump 自动回退 MMIO,信息不丢 |
 | 蓝牙 (MT6653) | 主线 BlueZ/btmtkuart、serdev raw H4、UARTHUB bypass、UART APDMA；配对/A2DP接收播放已通。#120原机地址、XO、OEM FEM与功率/RSSI校准生效，用户复测确认功能正常，本轮收尾；#119较远位置接收播放正常。长时间量化、Wi-Fi吞吐并发及s2idle联合回归另行验收。 |
 | Connectivity 电源栈 | connv3/conninfra、connfem(FEM)、NVRAM 加载、自动上电 |
+| RTC / 硬件时钟 | ✅ **MT6685基础计时已通（2026-11-29 #124）**：SPMI SID9 / RTC @0x580，标准`/dev/rtc0`；UTC读写、走时、重启HCTOSYS及挂起后读数通过。RTC alarm/wakeup未做，关机后人工开机保时与长期漂移待测。检查工具：`tools/rtc-mt6685-check.py`。 |
 | 电池电量计 | TI bq27541 @ i2c0 0x55;`/sys/class/power_supply/` 暴露容量/电压/电流/温度,GNOME 显示电量。只读。**i2c0 必须 100kHz**(400kHz 会超时读不到) |
 | 充电 (5V 标准) | MT6379(SPMI USID 0x0e):内核驱动(SPMI 控制器 + `mt6379_charger`)把 `AICR`/`ICHG` 提到 3A 并每 500 ms 轮询重设(抗拔插)。实测 `Charging` ~2.6A;**厂商快充(VOOC)未做** |
 | PMIC 栈 | mt6363/mt6373/mt6368/mt6369 四颗全部 `pmic_mng_register_device ok`;connv3 PMIC(mt6373)注册成功;MT6379 eUSB2 repeater probe+power on。主线无 MTK PMIC MFD ⇒ 触摸 VTP 已由内核 `mt6991-pmic-early`(DT 序列 + bare SWINF,subsys_initcall)接管;MT6363 三轨 `md-rails` 已由同一个 pmic-early 的 DT 子节点接管(b42 验证 `already in the target state`,init 副本已删);MT6373 PIO1/2/VAUD18 + GPIO 复位(codec-en GPIO9)由 pmic-early 早期序列接管,init 副本已删(2026-10-17) |
@@ -60,7 +61,7 @@
 | 双卡 / DSDS(SIM2) | FDT 有 `oplus,sim_detect`;目前只在单卡上验证过,SIM2/双卡未验证 |
 | USB-C DP Alt Mode / 外接显示 | FDT 有 `usb-dp-selector`/`dptx`/`edp-tx`;当前 USB-C 只做 host 数据,未移植 DP/eDP,外接屏未验证 |
 | USB device / gadget 模式 | 当前 `USB_MTU3_HOST=y` + mtk-xhci,只能做 host;要 adb/MTP/RNDIS 需重新启用 gadget(早期 CDC-ACM 见 `doc/archive/usb-gadget-progress-summary.md`) |
-| 硬件 RTC / 定时唤醒 | FDT 有 `mediatek,mt6685-rtc`(SPMI MT6685 MFD),无驱动 ⇒ 开机时间不持久、`wakealarm`/定时开机不可用 |
+| RTC 闹钟 / 定时唤醒 | #124基础计时已通；PMIC中断链、`wakealarm`、定时开机尚未实现。彻底关机后人工开机保时、长期漂移仍待验证。 |
 
 ## 蓝牙原机校准（2026-11-29，#120验收收尾）
 

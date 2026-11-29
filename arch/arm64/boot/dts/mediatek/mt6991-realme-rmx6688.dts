@@ -27,6 +27,10 @@
 	model = "realme GT7 (RMX6688)";
 	compatible = "realme,rmx6688", "mediatek,mt6991";
 
+	aliases {
+		rtc0 = &mt6685_rtc;
+	};
+
 	irled {
 		compatible = "pwm-ir-tx";
 		pwms = <&pwm 0 26316>;
@@ -317,6 +321,18 @@
  * until the kernel-raised rail has been proven on its own.
  */
 &spmi1 {
+	mt6685: pmic@9 {
+		compatible = "mediatek,mt6685";
+		reg = <0x9 SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		mt6685_rtc: rtc@580 {
+			compatible = "mediatek,mt6685-rtc";
+			reg = <0x580 0x46>;
+		};
+	};
+
 	mt6363: pmic@4 {
 		compatible = "mediatek,mt6363";
 		reg = <0x4 SPMI_USID>;
