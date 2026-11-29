@@ -69,7 +69,8 @@ MT6653 的初始化依据本机 Android HCI 读写采集及 OEM 设备树核对�
 RMX6688 hw-0 按 OEM SKU 修正天线/SPDT 配置，而非沿用 MTK 示例值。
 
 设备专有记录独立放在 `initramfs/firmware/mediatek/mt6653/`：`BT_Addr`、
-`CONNXO`、`BT_TX_POWER_LIMIT`，由 initramfs 仓库 gitignore 排除，构建以0600嵌入。
+`CONNXO`、`BT_TX_POWER_LIMIT`，随独立 initramfs 仓库提交，构建以0600嵌入。
+其中 BT_Addr 包含本机蓝牙地址；其他设备应以自身提取的数据替换。
 记录缺失时驱动告警并保留对应固件默认值；已提供但格式不符或命令失败时初始化报错。
 不会读写或改写手机 NVRAM 分区。可从自己设备的只读提取副本生成：
 

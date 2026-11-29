@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage this handset's MT6653 records without adding them to the firmware repo."""
+"""Prepare handset-specific MT6653 records for the initramfs firmware directory."""
 
 import argparse
 import hashlib
