@@ -4,10 +4,8 @@
 # The repo root IS the kernel tree; all build products land under out/
 # (kbuild O=out) so the git tree stays clean.
 #
-# Runs natively on the phone itself (aarch64 host, no cross toolchain needed)
-# and unchanged on an x86_64 host: the default clang/LLVM toolchain targets
-# aarch64 via --target (no cross binutils), and the init compile below does
-# the same when the host is not aarch64.
+# Project builds run on the x86_64 x99 host.  The default clang/LLVM toolchain
+# targets aarch64 via --target (no cross binutils), including the static init.
 # Produces:
 #   out/arch/arm64/boot/Image
 #   out/arch/arm64/boot/dts/mediatek/mt6991-realme-rmx6688.dtb
@@ -16,24 +14,53 @@
 # ramdisk, so the kernel is self-contained and does not depend on whatever
 # ramdisk the boot image happens to carry.
 #
-# Order matters: the external modules (scp / ccci_fsm_scp / connscp /
-# clk-mt6991-drv / gps_drv_dl_v062 / sensorhub_probe) are built *before* the
-# initramfs list is generated and the Image is linked, so the .ko files that
-# go into the initramfs are the ones built by this run.  A single `./build.sh`
-# always produces an Image whose initramfs carries the current modules.
+# Order matters: an initial cpio list is generated to bootstrap vmlinux, then
+# the external modules are built, and the final cpio list is regenerated
+# before Image is linked.  Required module and cpio source checks prevent a
+# successful-looking image from silently omitting these inputs.
 #
 # Foreground note: step [1/6] compiles the init. When running this script in
 # the background, run that static-init compile by hand first so a compile
 # error is not swallowed by the background chain.
 set -euo pipefail
 
-K=$(cd "$(dirname "$0")" && pwd)   # repo root = linux-7.2.3 kernel tree
+K=$(cd "$(dirname "$0")" && pwd)   # kernel tree root
 IRFS=$K/initramfs
 OUT=$K/out
 DTB=mediatek/mt6991-realme-rmx6688.dtb
+INIT_SRC=${INIT_SRC:-init-rootfs.c}
 
-# Building on-device with ~5 GB free: 4 jobs keeps memory pressure survivable.
-# Override with JOBS=n ./build.sh once you know it fits.
+require_file() {
+	if [ ! -f "$1" ]; then
+		echo "FAILED: required build input is missing: $1" >&2
+		exit 1
+	fi
+}
+
+for f in \
+	"$K/rmx6688.fragment" \
+	"$K/arch/arm64/configs/defconfig" \
+	"$K/arch/arm64/boot/dts/${DTB%.dtb}.dts" \
+	"$K/scripts/kconfig/merge_config.sh" \
+	"$IRFS/$INIT_SRC"; do
+	require_file "$f"
+done
+
+if [ "$INIT_SRC" = init-rootfs.c ]; then
+	for f in \
+		"$IRFS/minic/crt0.S" \
+		"$IRFS/minic/syscalls.c" \
+		"$IRFS/minic/string.c" \
+		"$IRFS/minic/stdio.c" \
+		"$IRFS/minic/alloc.c" \
+		"$IRFS/minic/dirent.c" \
+		"$IRFS/minic/misc.c" \
+		"$IRFS/minic/include/stdint.h"; do
+		require_file "$f"
+	done
+fi
+
+# Standalone default; the x99 workflow in AGENTS.md sets JOBS=40.
 JOBS=${JOBS:-4}
 
 # Toolchain: clang/LLVM/lld by default (kbuild LLVM=1 -> clang, ld.lld,
@@ -128,7 +155,7 @@ EOF
 	echo "dir /lib/modules 0755 0 0" >> "$IRFS/cpio_list"
 	for ko in scp.ko ccci_fsm_scp.ko connscp.ko clk-mt6991-drv.ko \
 			gps_drv_dl_v062.ko sensorhub_probe.ko; do
-		if [ -f "$K/$ko" ]; then
+		if [ -s "$K/$ko" ]; then
 			echo "file /lib/modules/$ko $K/$ko 0644 0 0" >> "$IRFS/cpio_list"
 		else
 			echo "  WARNING: $ko missing from $K (not embedded)"
@@ -136,11 +163,21 @@ EOF
 	done
 }
 
+verify_cpio_sources() {
+	local kind name source rest
+	while read -r kind name source rest; do
+		[ "$kind" = file ] || continue
+		if [ ! -f "$source" ]; then
+			echo "FAILED: initramfs input is missing: $source" >&2
+			exit 1
+		fi
+	done < "$IRFS/cpio_list"
+}
+
 echo "==> [1/6] static init"
 # INIT_SRC picks the init source.  Default init-rootfs.c is the minimal
 # rootfs-switch init; INIT_SRC=init.c builds the bring-up test init (the
 # display/touch register tests, then a reboot to Android).
-INIT_SRC=${INIT_SRC:-init-rootfs.c}
 if [ "$INIT_SRC" = init-rootfs.c ]; then
 	# init-rootfs.c is freestanding: it links against the in-tree minic
 	# (no host libc at all), so it can be built with the same toolchain
@@ -164,6 +201,7 @@ ls -la "$IRFS/init"
 echo "==> [2/6] config"
 # CONFIG_INITRAMFS_SOURCE is generated here so the fragment stays path-free.
 gen_cpio_list
+verify_cpio_sources
 
 cat "$K/rmx6688.fragment" > "$OUT/.fragment.gen"
 echo "CONFIG_INITRAMFS_SOURCE=\"$IRFS/cpio_list\"" >> "$OUT/.fragment.gen"
@@ -192,6 +230,18 @@ for o in CONFIG_FB=y CONFIG_FB_SIMPLE=y CONFIG_FRAMEBUFFER_CONSOLE=y \
 		fail=1
 	fi
 done
+if grep -qx "CONFIG_ARM64_SVE=y" "$OUT/.config"; then
+	echo "  ok      CONFIG_ARM64_SVE=y"
+	else
+		echo "  PROBLEM CONFIG_ARM64_SVE must be enabled -> $(grep '^CONFIG_ARM64_SVE=' "$OUT/.config" || echo 'state missing')"
+		fail=1
+	fi
+if grep -qx "# CONFIG_ARM64_SME is not set" "$OUT/.config"; then
+	echo "  ok      CONFIG_ARM64_SME disabled (unsupported on MT6991)"
+	else
+		echo "  PROBLEM CONFIG_ARM64_SME must be disabled -> $(grep '^CONFIG_ARM64_SME=' "$OUT/.config" || echo 'state missing')"
+		fail=1
+	fi
 if grep -qx "CONFIG_DRM_SIMPLEDRM=y" "$OUT/.config"; then
 	echo "  PROBLEM CONFIG_DRM_SIMPLEDRM=y conflicts with FB_SIMPLE"
 	fail=1
@@ -347,12 +397,21 @@ if [ -n "$ko" ]; then
 	cp "$ko" "$K/gps_drv_dl_v062.ko"
 	echo "  cached $ko -> $K/gps_drv_dl_v062.ko"
 else
-	echo "  WARNING: gps_drv_dl_v062.ko not found"
+ echo "  WARNING: gps_drv_dl_v062.ko not found"
 fi
+
+for ko in scp.ko ccci_fsm_scp.ko connscp.ko clk-mt6991-drv.ko \
+		gps_drv_dl_v062.ko sensorhub_probe.ko; do
+	if [ ! -s "$K/$ko" ]; then
+		echo "FAILED: required initramfs module was not built: $K/$ko" >&2
+		exit 1
+	fi
+done
 
 echo "==> [5/6] initramfs cpio_list"
 # Regenerate now that this run's .ko are cached, then link.
 gen_cpio_list
+verify_cpio_sources
 cat "$IRFS/cpio_list"
 
 echo "==> [6/6] kernel Image (this is the long part)"
@@ -361,15 +420,17 @@ ARCH=arm64 make O="$OUT" -j"$JOBS" Image
 # gen_init_cpio only *warns* (exit 0) about lines it cannot parse and silently
 # drops them; if /init is dropped the image has no init and the kernel panics
 # with "VFS: Cannot open root device".  Re-run it and fail on any error.
-if [ -x "$OUT/usr/gen_init_cpio" ]; then
-	err=$("$OUT/usr/gen_init_cpio" "$IRFS/cpio_list" 2>&1 >/dev/null)
-	if [ -n "$err" ]; then
-		echo "  FAILED: gen_init_cpio reported errors (cpio entry dropped?):"
-		echo "$err"
-		exit 1
-	fi
-	echo "  ok      initramfs cpio_list parsed cleanly"
+if [ ! -x "$OUT/usr/gen_init_cpio" ]; then
+	echo "FAILED: gen_init_cpio was not built; cannot validate initramfs inputs" >&2
+	exit 1
 fi
+err=$("$OUT/usr/gen_init_cpio" "$IRFS/cpio_list" 2>&1 >/dev/null)
+if [ -n "$err" ]; then
+	echo "  FAILED: gen_init_cpio reported errors (cpio entry dropped?):"
+	echo "$err"
+	exit 1
+fi
+echo "  ok      initramfs cpio_list parsed cleanly"
 
 echo
 echo "--- verifying the DTB actually embedded in the Image ---"
