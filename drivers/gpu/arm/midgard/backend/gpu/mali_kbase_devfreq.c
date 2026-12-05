@@ -157,6 +157,24 @@ static int kbase_devfreq_target(struct device *dev, unsigned long *target_freq, 
 		return 0;
 	}
 
+	/*
+	 * On MT6991 the GPU DVFS is owned by the MFG power domain / GPUEB:
+	 * clk_set_rate() on the core/stacks clocks does not reach the
+	 * firmware. Commit the OPP level through the PM domain so the
+	 * paired GPU/stack operating point is applied.
+	 */
+	if (dev->pm_domain) {
+		err = dev_pm_opp_set_rate(dev, nominal_freq);
+		if (err) {
+			dev_err(dev, "Failed to set OPP %lu (%d)\n",
+				nominal_freq, err);
+			return err;
+		}
+		kbdev->current_nominal_freq = nominal_freq;
+		*target_freq = nominal_freq;
+		return 0;
+	}
+
 	kbase_devfreq_opp_translate(kbdev, nominal_freq, &core_mask, freqs, volts);
 
 #if IS_ENABLED(CONFIG_REGULATOR)

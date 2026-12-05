@@ -258,8 +258,7 @@ fi
 if grep -qx "CONFIG_MALI_MIDGARD=y" "$OUT/.config"; then
 	for o in 'CONFIG_MALI_CSF_SUPPORT=y' \
 		'CONFIG_MALI_PLATFORM_NAME="mt6991_mainline"' \
-		'# CONFIG_DRM_PANTHOR is not set' \
-		'# CONFIG_MALI_DEVFREQ is not set'; do
+		'# CONFIG_DRM_PANTHOR is not set'; do
 		if ! grep -qxF "$o" "$OUT/.config"; then
 			echo "  MISSING KBase bring-up option: $o"
 			fail=1
