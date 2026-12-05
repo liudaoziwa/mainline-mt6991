@@ -255,6 +255,21 @@ if grep -qx "CONFIG_DRM_SIMPLEDRM=y" "$OUT/.config"; then
 	echo "  PROBLEM CONFIG_DRM_SIMPLEDRM=y conflicts with FB_SIMPLE"
 	fail=1
 fi
+if grep -qx "CONFIG_MALI_MIDGARD=y" "$OUT/.config"; then
+	for o in 'CONFIG_MALI_CSF_SUPPORT=y' \
+		'CONFIG_MALI_PLATFORM_NAME="mt6991_mainline"' \
+		'# CONFIG_DRM_PANTHOR is not set' \
+		'# CONFIG_MALI_DEVFREQ is not set'; do
+		if ! grep -qxF "$o" "$OUT/.config"; then
+			echo "  MISSING KBase bring-up option: $o"
+			fail=1
+		fi
+	done
+	if grep -q '^CONFIG_PAGE_MIGRATION_SUPPORT=[ym]' "$OUT/.config"; then
+		echo "  PROBLEM KBase page migration is not ported to this kernel"
+		fail=1
+	fi
+fi
 grep -q "^CONFIG_INITRAMFS_SOURCE=\"$IRFS/cpio_list\"" "$OUT/.config" \
 	&& echo "  ok      CONFIG_INITRAMFS_SOURCE" || { echo "  MISSING CONFIG_INITRAMFS_SOURCE"; fail=1; }
 grep -q "^CONFIG_ARM64_EMBEDDED_DTB_SOURCE=\"arch/arm64/boot/dts/$DTB\"" "$OUT/.config" \

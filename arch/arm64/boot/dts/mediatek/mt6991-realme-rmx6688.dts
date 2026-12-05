@@ -266,20 +266,6 @@
 	};
 
 	/*
-	 * GPU supply stub: panthor calls dev_pm_opp_set_regulators() with
-	 * names[] = { "mali" } and refuses to probe without it.  The real VGPU
-	 * rail is left powered as the bootloader set it.  min == max is
-	 * required by regulator-fixed.
-	 */
-	vdd_gpu: regulator-gpu {
-		compatible = "regulator-fixed";
-		regulator-name = "vdd_gpu";
-		regulator-min-microvolt = <750000>;
-		regulator-max-microvolt = <750000>;
-		regulator-always-on;
-	};
-
-	/*
 	 * Volume-down button.  The power and volume-up buttons come from the
 	 * MT6363 PMIC (see &mt6363 below); volume-down is not wired to the
 	 * SoC KPD matrix but to GPIO11 as a plain active-low EINT.  Marked as
@@ -818,9 +804,10 @@
 	};
 };
 
-&gpu {
-	mali-supply = <&vdd_gpu>;
-};
+/* GPU power and OPPs are owned by the MFG power-domain driver/GPUEB.  Do not
+ * attach a mali-supply here: KBase's generic regulator setup runs after the
+ * power domain has populated the GPU OPP table and fails with -EBUSY.
+ */
 
 &cpu0 { cpu-supply = <&vproc>; };
 &cpu1 { cpu-supply = <&vproc>; };

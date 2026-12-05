@@ -1004,7 +1004,7 @@
 	};
 
 	/*
-	 * ARM Immortalis-G925 GPU via panthor (CSF generation).
+	 * ARM Immortalis-G925 GPU via KBase (CSF generation).
 	 *
 	 * Power and clocks are managed by the MFG pmdomain driver
 	 * (mtk-mfg-pmdomain), which communicates with GPUEB firmware.
@@ -1014,12 +1014,15 @@
 	 *   SPI 606 = JOB,  SPI 605 = MMU,  SPI 604 = GPU
 	 */
 	gpu: gpu@48000000 {
-		compatible = "mediatek,mt6991-mali", "arm,mali-valhall-csf";
+		compatible = "mediatek,mt6991-kbase";
 		reg = <0x0 0x48000000 0x0 0x480000>;
+		l2-hash-values = <0xb 0xe 0x0>;
 		interrupts = <GIC_SPI 606 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 605 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 604 IRQ_TYPE_LEVEL_HIGH 0>;
-		interrupt-names = "job", "mmu", "gpu";
+		interrupt-names = "JOB", "MMU", "GPU";
+		/* KBase COHERENCY_NONE; keep explicit cache maintenance. */
+		system-coherency = <31>;
 		clocks = <&mfg_pd 0>, <&mfg_pd 1>;
 		clock-names = "core", "stacks";
 		power-domains = <&mfg_pd>;
