@@ -1028,6 +1028,17 @@
 		power-domains = <&mfg_pd>;
 		status = "okay";
 	};
+
+	/*
+	 * DVFSRC: collects DRAM/vcore bandwidth requests.  Its OPP tables are
+	 * only programmed by the secure firmware when the OS issues
+	 * MTK_SIP_DVFSRC_INIT; see mtk-dvfsrc-init.c.
+	 */
+	dvfsrc: dvfsrc@1c013000 {
+		compatible = "mediatek,mt6991-dvfsrc-init";
+		reg = <0 0x1c013000 0 0x1000>;
+		status = "okay";
+	};
 };
 
 / {

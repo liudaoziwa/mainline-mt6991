@@ -644,3 +644,6 @@ CONFIG_MALI_EXPERT=y
 # --- dma-buf system heap: PanVK kbase WSI / dma-buf export ---
 CONFIG_DMABUF_HEAPS=y
 CONFIG_DMABUF_HEAPS_SYSTEM=y
+
+# DVFSRC init + standing DRAM bandwidth vote (MT6991)
+CONFIG_MTK_DVFSRC_INIT=y
