@@ -361,6 +361,7 @@ static struct mtk_icc_desc mt8196_emi_icc = {
 
 static const struct of_device_id mtk_mt8196_emi_icc_of_match[] = {
 	{ .compatible = "mediatek,mt8196-emi", .data = &mt8196_emi_icc },
+	{ .compatible = "mediatek,mt6991-emi", .data = &mt8196_emi_icc },
 	{ /* sentinel */ },
 };
 MODULE_DEVICE_TABLE(of, mtk_mt8196_emi_icc_of_match);
