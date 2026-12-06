@@ -18,6 +18,7 @@
 
 #include <dt-bindings/clock/mediatek,mt8196-clock.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interconnect/mediatek,mt8196.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
@@ -1026,18 +1027,25 @@
 		clocks = <&mfg_pd 0>, <&mfg_pd 1>;
 		clock-names = "core", "stacks";
 		power-domains = <&mfg_pd>;
+		interconnects = <&dvfsrc_emi MASTER_GPUSYS
+				 &dvfsrc_emi SLAVE_DDR_EMI>;
+		interconnect-names = "dram";
 		status = "okay";
 	};
 
 	/*
-	 * DVFSRC: collects DRAM/vcore bandwidth requests.  Its OPP tables are
-	 * only programmed by the secure firmware when the OS issues
-	 * MTK_SIP_DVFSRC_INIT; see mtk-dvfsrc-init.c.
+	 * DVFSRC and the MT8196-compatible EMI interconnect provider.  The
+	 * GPU submits its bandwidth request through this provider while active.
 	 */
 	dvfsrc: dvfsrc@1c013000 {
-		compatible = "mediatek,mt6991-dvfsrc-init";
+		compatible = "mediatek,mt6991-dvfsrc";
 		reg = <0 0x1c013000 0 0x1000>;
 		status = "okay";
+
+		dvfsrc_emi: interconnect {
+			compatible = "mediatek,mt6991-emi";
+			#interconnect-cells = <1>;
+		};
 	};
 };
 
