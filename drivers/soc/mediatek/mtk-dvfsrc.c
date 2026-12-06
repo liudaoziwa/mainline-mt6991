@@ -647,6 +647,39 @@ int mtk_dvfsrc_query_info(const struct device *dev, u32 cmd, int *data)
 }
 EXPORT_SYMBOL(mtk_dvfsrc_query_info);
 
+/*
+ * Compatibility helper used by the in-tree MediaTek modem and WLAN code.
+ * Keep the lookup on the standard OPP table so those clients can continue
+ * using their optional per-OPP ICC requests with the upstream DVFSRC driver.
+ */
+u32 dvfsrc_get_required_opp_peak_bw(struct device_node *np, int index)
+{
+	struct device_node *opp_table, *opp_np;
+	u32 peak_bw = 0;
+	int i = 0;
+
+	if (!np || index < 0)
+		return 0;
+
+	opp_table = of_parse_phandle(np, "operating-points-v2", 0);
+	if (!opp_table)
+		return 0;
+
+	for_each_available_child_of_node(opp_table, opp_np) {
+		if (i++ != index)
+			continue;
+
+		if (of_property_read_u32(opp_np, "opp-peak-kBps", &peak_bw))
+			peak_bw = 0;
+		of_node_put(opp_np);
+		break;
+	}
+
+	of_node_put(opp_table);
+	return peak_bw;
+}
+EXPORT_SYMBOL_GPL(dvfsrc_get_required_opp_peak_bw);
+
 static int mtk_dvfsrc_probe(struct platform_device *pdev)
 {
 	struct arm_smccc_res ares;
@@ -664,7 +697,8 @@ static int mtk_dvfsrc_probe(struct platform_device *pdev)
 	if (IS_ERR(dvfsrc->regs))
 		return PTR_ERR(dvfsrc->regs);
 
-	dvfsrc->clk = devm_clk_get_enabled(&pdev->dev, NULL);
+	/* MT6991 keeps DVFSRC clocking enabled by secure firmware. */
+	dvfsrc->clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
 	if (IS_ERR(dvfsrc->clk))
 		return dev_err_probe(&pdev->dev, PTR_ERR(dvfsrc->clk),
 				     "Couldn't get and enable DVFSRC clock\n");
@@ -860,6 +894,7 @@ static const struct of_device_id mtk_dvfsrc_of_match[] = {
 	{ .compatible = "mediatek,mt8183-dvfsrc", .data = &mt8183_data },
 	{ .compatible = "mediatek,mt8195-dvfsrc", .data = &mt8195_data },
 	{ .compatible = "mediatek,mt8196-dvfsrc", .data = &mt8196_data },
+	{ .compatible = "mediatek,mt6991-dvfsrc", .data = &mt8196_data },
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, mtk_dvfsrc_of_match);
