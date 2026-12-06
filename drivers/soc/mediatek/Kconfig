@@ -37,19 +37,6 @@ config MTK_DVFSRC
 	  software, and performing bandwidth scaling to provide the
 	  best achievable performance-per-watt.
 
-config MTK_DVFSRC_INIT
-	tristate "Minimal MediaTek DVFSRC bring-up initialisation"
-	depends on ARCH_MEDIATEK
-	help
-	  Minimal DVFSRC initialisation for SoCs whose secure firmware only
-	  programs the DVFSRC OPP tables when the OS issues the DVFSRC secure
-	  monitor call.  On MT6991 the collector otherwise stays at the lowest
-	  DRAM level, which halves the memory bandwidth of the whole SoC.
-
-	  This is a bring-up stopgap until mainline has a full DVFSRC driver
-	  with interconnect/bandwidth clients.  It performs the init and start
-	  calls and places a standing software bandwidth vote.
-
 config MTK_INFRACFG
 	bool "MediaTek INFRACFG Support"
 	select REGMAP
