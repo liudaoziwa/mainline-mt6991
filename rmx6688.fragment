@@ -644,6 +644,9 @@ CONFIG_MALI_EXPERT=y
 # --- dma-buf system heap: PanVK kbase WSI / dma-buf export ---
 CONFIG_DMABUF_HEAPS=y
 CONFIG_DMABUF_HEAPS_SYSTEM=y
+# CMA heap: mtk-drm imports only physically contiguous dma-bufs, so the WSI
+# buffers exported to the Wayland compositor must come from CMA.
+CONFIG_DMABUF_HEAPS_CMA=y
 
 # MT6991 DVFSRC + dynamic GPU DRAM bandwidth requests through ICC
 CONFIG_MTK_DVFSRC=y
