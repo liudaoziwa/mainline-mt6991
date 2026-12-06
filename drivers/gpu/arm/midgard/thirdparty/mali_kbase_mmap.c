@@ -371,9 +371,7 @@ check_current:
 		}
 	}
 #else
-	unsigned long high_limit, gap_start, gap_end;
-
-	MA_STATE(mas, &current->mm->mm_mt, 0, 0);
+	unsigned long gap_max, gap_start, gap_end;
 
 	/*
 	 * Adjust search limits by the desired length.
@@ -382,19 +380,46 @@ check_current:
 	gap_end = info->high_limit;
 	if (gap_end < info->length)
 		return -ENOMEM;
-	high_limit = gap_end - info->length;
+	/* Highest byte address at which a suitable gap may end. */
+	gap_max = gap_end - 1;
 
-	if (info->low_limit > high_limit)
+	if (info->low_limit > gap_max)
 		return -ENOMEM;
 
 	while (true) {
-		if (mas_empty_area_rev(&mas, info->low_limit, info->high_limit - 1, info->length))
+		/*
+		 * Use a fresh maple tree state for every attempt.  Reusing
+		 * the state of a completed search is not supported and could
+		 * make the reverse walk ascend through stale nodes.
+		 */
+		MA_STATE(mas, &current->mm->mm_mt, 0, 0);
+
+		if (gap_max - info->low_limit + 1 < info->length)
 			return -ENOMEM;
+
+		if (mas_empty_area_rev(&mas, info->low_limit, gap_max,
+				       info->length))
+			return -ENOMEM;
+
 		gap_end = mas.last + 1;
 		gap_start = mas.index;
 
-		if (align_and_check(&gap_end, gap_start, info, is_shader_code, is_same_4gb_page))
+		if (align_and_check(&gap_end, gap_start, info, is_shader_code,
+				    is_same_4gb_page))
 			return gap_end;
+
+		/*
+		 * The highest gap is large enough but its alignment
+		 * constraints cannot be satisfied.  Skip the whole gap and
+		 * search below it.  gap_start is strictly below gap_max for
+		 * a non-empty gap, so this makes progress; retrying with
+		 * unchanged limits (as this loop used to do) never
+		 * terminates and was seen as an unkillable task spinning in
+		 * mas_ascend().
+		 */
+		if (!gap_start || gap_start - 1 < info->low_limit)
+			return -ENOMEM;
+		gap_max = gap_start - 1;
 	}
 #endif
 	return -ENOMEM;
