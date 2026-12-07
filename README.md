@@ -1,8 +1,8 @@
 # RMX6688 (realme GT7 / Dimensity 9400+ / MT6991) mainline bring-up
 
-> 状态更新：2026-11-30，Linux 7.3.5，当前镜像#126（MT6379手电筒多档及用户手动s2idle后重新点亮通过；#124 RTC、#122双麦克风修复保留）；蓝牙验收/回退基线#120，s2idle基本功能基线#116、提交源码重建验收#117，#122音频联合回归已通过。
+> 状态更新：2026-12-07，Linux 7.3.5；**基带未READY回归已修复**（7.3 rebase 的 kthread nullfs 路径解析问题，6/6 冷启动 READY，见“基带未READY回归修复”）；#126 MT6379手电筒、#124 RTC、#122双麦克风、#120蓝牙验收基线保留。
 > **s2idle基本功能已完成**：完全熄屏、音量下唤醒、桌面/触摸及Wi-Fi恢复。
-> 长期稳定性、整机功耗、电源键唤醒与deep仍待完成；基带未READY回归和ADSP/功放错误见下方“s2idle修复与验证”。
+> 长期稳定性、整机功耗、电源键唤醒与deep仍待完成；ADSP/功放错误见下方“s2idle修复与验证”。
 
 ## 功能现状
 
@@ -29,7 +29,7 @@
 | PMIC 栈 | mt6363/mt6373/mt6368/mt6369 四颗全部 `pmic_mng_register_device ok`;connv3 PMIC(mt6373)注册成功;MT6379 eUSB2 repeater probe+power on。主线无 MTK PMIC MFD ⇒ 触摸 VTP 已由内核 `mt6991-pmic-early`(DT 序列 + bare SWINF,subsys_initcall)接管;MT6363 三轨 `md-rails` 已由同一个 pmic-early 的 DT 子节点接管(b42 验证 `already in the target state`,init 副本已删);MT6373 PIO1/2/VAUD18 + GPIO 复位(codec-en GPIO9)由 pmic-early 早期序列接管,init 副本已删(2026-10-17) |
 | 按键 (电源/音量) | 电源=MT6363 PWRKEY、音量上=MT6363 HOMEKEY(`mt6363-spmi-keys` 轮询 `TOPSTATUS`,因 MT6991 SPMI 无 IRQ domain);音量下=`gpio-keys` GPIO11。实机可用 |
 | SCP (RV33 tinysys) | 以模块形式跑:`scp.ko` / `ccci_fsm_scp.ko`(AP 侧 CCISM)/ `connscp.ko` / `clk-mt6991-drv.ko` / `sensorhub_probe.ko`。`SCP READY` + `freq=190`(DVFS 工作)、ULPOSC cali 通过、AP↔SCP IPI/CCISM 双向通;`scp_ap_ready` sysfs + init `wait_scp_ready()` 保证 modem 在 SCP 完全就绪后再启动 |
-| 基带 / Modem (M80) | 历史曾实现READY、AT tty、FS/RPC和ModemManager控制面；**当前存在未READY/STOP-START回归**，引入版本尚未定位，按用户要求延期。异常循环可经SCP IRQ288提前唤醒s2idle；不能沿用“READY稳定、仅剩数据面”的历史结论。 |
+| 基带 / Modem (M80) | ✅ **未READY回归已修复（2026-12-07）**：7.3 rebase 的 VFS 改动让内核线程以 nullfs 解析绝对路径（`chroot_fs_refs()` 跳过 `PF_KTHREAD`、PID1 不再 `CLONE_FS`），CCCI FS 服务所在的 CCIF rxq kworker 打开 `X:\DEV_INFO`/`Z:`/`S:`/`T:` 全部 -ENOENT，回退零数据导致 HRID 校验失败并断言 `SST_secure.c:409`。改用 `scoped_with_init_fs()` 解析（`port_char.c`、`port_rpc.c`，提交 `158dc389e`）后 6/6 次冷启动 `md_state 3→4`（~5.8–6.0s），AT tty、FS/RPC、ModemManager 控制面沿用历史结论；**数据面仍待**（见下）。 |
 | 热管理 (LVTS) | 31 传感器(25 有效);LVTS 硬件热复位保护,不做软件降频 |
 | 传感器 (SCP sensorhub) | 复用 stock SCP 固件,由它驱动 **bmi2xy 加速度+陀螺 / akm09919 磁力计 / tcs3720 距离+ALS**;AP 侧 `sensorhub_probe.ko` 做 IPI/ready 握手、6 个共享内存环(数据/super/列表/调试/cmd)与按 IIO buffer 开关 FW 传感器类型(accel 1 / gyro 4 / mag 2 / prox 8 / cct 95)。用户态 5 个 IIO 设备:`bmi2xy`(s16 mg,9806 µm/s²,mount matrix 修正 ⇒ GNOME 自动旋转)、`bmi2xy_gyro`(s32 µrad/s,10 ms)、`akm09919_mag`(s32 nT ⇒ µT)、`tcs3720_ps`(FW 已阈值化,nearlevel=1)、`tcs3720_light`(lux 取自 cct 多通道 **super 环** value[10],~1 Hz ⇒ 自动亮度);cct 值布局 v[0]=色温K、v[3..6]=RGBC、v[10]=lux |
 | 系统 suspend/resume (s2idle) | **基本功能完成（#116）**：devices/platform异步分级通过，真实挂起完全熄屏、音量下IRQ25唤醒、桌面/触摸及Wi-Fi正常恢复，无本轮panic/服务watchdog重启；仅s2idle/freeze，完整低功耗与长期稳定性待验。 |
@@ -44,7 +44,7 @@
 |---|---|
 
 | WiFi 热点 (SoftAP) | 开放 AP + NAT 可用(`GT7-Open`);**WPA2 4-way 仍失败**;为避免影响正常启动已 `systemctl disable hotspot`。详见 `doc/CONNECTIVITY_PORT_NOTES.md` §13.7 |
-| 数据面(上网) | 以下为历史READY条件下的独立问题，须先修当前未READY回归：ModemManager 控制面(握手/注册/APN profile/`mobile_data`)已通,modem 也已注册在 5G NR(`+C5GREG: 0,1`;`AT+CGDCONT?` 裸 `OK` = AP 从未配过 APN);但 `DATA_ACT` 被 modem 本地拒(`D2CPM_INVAL_ARG/NOT_PERM/NW_UNKNOWN`),`AT+CGACT=1,0` 报同一个 cause ⇒ 门槛在 modem 侧状态、与 MIPC payload 无关。缺 RIL 等价物给 ccmni 配地址 |
+| 数据面(上网) | READY 回归已修复（2026-12-07，见下节），以下为独立的 modem 侧问题：ModemManager 控制面(握手/注册/APN profile/`mobile_data`)已通,modem 也已注册在 5G NR(`+C5GREG: 0,1`;`AT+CGDCONT?` 裸 `OK` = AP 从未配过 APN);但 `DATA_ACT` 被 modem 本地拒(`D2CPM_INVAL_ARG/NOT_PERM/NW_UNKNOWN`),`AT+CGACT=1,0` 报同一个 cause ⇒ 门槛在 modem 侧状态、与 MIPC payload 无关。缺 RIL 等价物给 ccmni 配地址 |
 | s2idle后续验收 | 基本关屏/音量下恢复已完成；#116长驻留/重复稳定性、正常READY基带条件、整机功耗、电源键唤醒仍待验；deep未做。 |
 | 快充 VOOC/SuperVOOC | 需电荷泵 `mt6379_2p`(i2c3 0x53)+专有协议+OPPO 框架;当前仅 5V 标准充电 |
 | GPS | **内核侧 100% 打通**(`gps_drv_dl_v062` + DTS `gps@40c00000` + connv2 上电 WDT 修复;chipid/MCU/GDL 链路全通);卡在厂商 userspace(`mnld` 依赖 Android binder)。详见 `doc/GPS_PORT_NOTES.md` |
@@ -63,6 +63,51 @@
 | USB-C DP Alt Mode / 外接显示 | FDT 有 `usb-dp-selector`/`dptx`/`edp-tx`;当前 USB-C 只做 host 数据,未移植 DP/eDP,外接屏未验证 |
 | USB device / gadget 模式 | 当前 `USB_MTU3_HOST=y` + mtk-xhci,只能做 host;要 adb/MTP/RNDIS 需重新启用 gadget(早期 CDC-ACM 见 `doc/archive/usb-gadget-progress-summary.md`) |
 | RTC 闹钟 / 定时唤醒 | #124基础计时已通；PMIC中断链、`wakealarm`、定时开机尚未实现。彻底关机后人工开机保时、长期漂移仍待验证。 |
+
+## 基带未READY回归修复（2026-12-07，7.3 rebase 的 VFS 改动）
+
+**症状**：7.3.3 起 MD 在 `md_state 2→3` 后 0.3–3.4s 内 `early exception detected`，
+`3→5` 后进入 STOP/START 循环，最终断言 `mcu/service/sst/src/SST_secure.c:409`，
+mini_dump 里是 `nvram_file_overwrite_check fail @165`。对照：7.2.15（`d20116c51`）
+6/7 次 READY；7.3.3（`bb2218719`）= `d20116c51` + “rebase onto 7.3.3”
+（单一大 squash，无上游历史可 bisect），两次启动均确定性失败。
+
+**取证**：在 7.3.3 上打开 `CCCI_LOG_ALL_UART`，并在 `port_char.c` 的
+`X:\DEV_INFO` 读路径打印实际字节。结果是 16B 读取“成功”（`n=16`）但内容全 0，
+而设备 `/mnt/vendor/protect_f|s/md/DEV_INFO` 实为
+`b2 f0 b0 40 36 08 6c 4e e2 2c 14 b9 ad de 12 b5`。再打印 `fs_vfs_open()`
+的候选路径：`/mnt/vendor/protect_f|s/md/DEV_INFO` 与 `/newroot/...` 全部
+`-ENOENT`，随后走 `fs_zero_data` 回退。
+
+**根因**：7.3 的 VFS 重构中 PID 1 不再以 `CLONE_FS` 创建，`chroot_fs_refs()`
+显式跳过 `PF_KTHREAD`，内核线程的绝对路径解析落在 nullfs（空根）上；只有显式
+使用 `scoped_with_init_fs()` 才回到 PID 1 的 root。CCCI 的 FS 服务跑在 CCIF
+rxq kworker（日志里的 `kworker/u33`）中，于是 `X:`/`Z:`/`S:`/`T:` 的 live 文件
+全部打不开，FS 层回退零数据，MD 非首次启动的 HRID/DEV_INFO 校验失败。
+7.2.15 之所以正常，是当时 `user_mode_thread(kernel_init, NULL, CLONE_FS)`，
+kthread 与 PID 1 共享 fs_struct。
+
+**修复**：两处 `filp_open()` 使用内核为此提供的 `scoped_with_init_fs()`
+（临时切到 `userspace_init_fs`，即 PID 1 当前 root：switch_root 前是 initramfs，
+之后是真实 rootfs）：
+
+| 文件 | 位置 |
+|---|---|
+| `drivers/misc/mediatek/eccci/port/port_char.c` | `fs_vfs_open()` 的 `filp_open(vpath, ...)` |
+| `drivers/misc/mediatek/eccci/port/port_rpc.c` | `ccci_nvram_load()` 的 `/dev/disk/by-partlabel/nvram`（AMMS 缓存，同样在 kworker） |
+
+提交：`158dc389e eccci: resolve live FS paths via PID 1's fs in kernel threads`。
+
+**验证**：7.3.5 正式树 6/6 次冷启动 `md_state change from 3 to 4`
+（5.83–6.01s），`early exception` / `SST_secure` / `overwrite_check fail` /
+`3→5` 计数均为 0；每次重启后 Wi-Fi（MT6653）自动关联 `armbian`、DHCP 拿回
+`10.42.0.13`、SSH 与传输正常。取证日志：`/a/modem-work/kernel (9).log`
+（-ENOENT 现场）、`kernel (10).log`（修复后 READY）；镜像：
+`boot-bb2218719-fix1.img`（7.3.3 调试版）、`bt/new-boot.img.fix1`
+（7.3.5 正式版，boot sha256 `346423dc…`，Image `3a9a0068…`）。
+
+**遗留**：数据面（`DATA_ACT`/APN/ccmni 配址）与本次回归无关，按原验收推进；
+s2idle 与基带联合验收须在 READY 正常、无 SIGSTOP 隔离条件下重做。
 
 ## MT6379手电筒（2026-11-30，#126）
 
@@ -148,12 +193,13 @@ MT6991显示接管路径和已验证的音量下唤醒源。
 
 ### 基带、ADSP和功放待办及回归要求
 
-**基带**：当前未READY/STOP-START回归的引入版本和根因未定位，按用户要求延期。
-异常循环曾经SCP IRQ288提前唤醒；不是本轮已修复项，也不能归为历史DATA_ACT拒绝。
-以后修CCCI/SCP/CCISM、唤醒IRQ、时钟/电源时可能影响s2idle，不能保证不回归。
-需在ccci_mdinit正常运行、无SIGSTOP隔离下联合验收冷启动/恢复后READY、AT/注册、
-无异常EE/reset/启动循环，并记录实际唤醒源。通信策略允许的唤醒须与异常周期唤醒区分；
-不能永久屏蔽共享SCP IRQ或kill进程来冒充修复。
+**基带**：未READY/STOP-START回归已于2026-12-07定位并修复（7.3 rebase 后内核线程
+以 nullfs 解析绝对路径，CCCI FS 的 kworker 打不开 `X:`/`Z:`/`S:`/`T:` live 文件；
+详见上节，提交 `158dc389e`）。7.3.5 正式树冷启动 READY 已 6/6 复现通过（~5.8–6.0s）。
+**数据面（DATA_ACT/APN、ccmni 配址）仍未解**，与本次回归无关，按原验收推进。
+s2idle 与基带联合验收须在 `ccci_mdinit` 正常运行、无 SIGSTOP 隔离条件下重做
+（devices/platform 异步、>5 分钟驻留、重复挂起、实际唤醒源）；通信策略允许的唤醒
+须与异常周期唤醒区分，不能永久屏蔽共享 SCP IRQ 或 kill 进程来冒充修复。
 
 **ADSP-INFRA**：已见`set_bus_protection val=0xfab80023`（也有`0xfab81823`）、
 `mask=0x400000, (val & mask)=0x0`，随后`Failed to power off domain adsp-infra(-110 0)`。
