@@ -6,6 +6,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/module.h>
@@ -821,7 +822,9 @@ static int ccci_nvram_load(void)
 
 	if (g_nvram_data)
 		return 0;
-	f = filp_open(CCCI_NVRAM_SRC, O_RDONLY | O_LARGEFILE, 0);
+	/* kthread path lookup: resolve against PID 1's root, not nullfs */
+	scoped_with_init_fs()
+		f = filp_open(CCCI_NVRAM_SRC, O_RDONLY | O_LARGEFILE, 0);
 	if (IS_ERR(f)) {
 		CCCI_BOOTUP_LOG(0, RPC, "nvram: open %s fail %ld\n",
 				CCCI_NVRAM_SRC, PTR_ERR(f));

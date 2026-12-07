@@ -6,6 +6,7 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/fs.h>
+#include <linux/fs_struct.h>
 #include <linux/kernel.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
@@ -458,7 +459,17 @@ static struct file *fs_vfs_open(const char *path, char *vp, size_t vpsz)
 		if (fs_vfs_build(path, map->base[i], vpath,
 				 sizeof(vpath)) != 0)
 			return NULL;
-		f = filp_open(vpath, O_RDONLY | O_LARGEFILE, 0);
+		/*
+		 * Kernel threads resolve absolute paths against nullfs since the
+		 * 7.3 VFS rework (chroot_fs_refs() skips PF_KTHREAD and PID 1 is
+		 * no longer created with CLONE_FS).  This reply runs in the CCIF
+		 * rxq kworker, so switch to PID 1's root for the lookup: the
+		 * initramfs before switch_root, the real rootfs afterwards.
+		 * Otherwise every live file returns -ENOENT and the modem gets
+		 * zero-filled NV data (HRID check fails, SST_secure.c:409).
+		 */
+		scoped_with_init_fs()
+			f = filp_open(vpath, O_RDONLY | O_LARGEFILE, 0);
 		if (!IS_ERR(f)) {
 			if (vp && vpsz)
 				strscpy(vp, vpath, vpsz);
