@@ -266,3 +266,23 @@ strip initramfs/init
 | 获取KVM | 擦除gz分区以获得KVM，刷回安卓也要一并刷回gz分区，获取KVM有一定风险，在mtk新v6设备上对于gz hyp，bl2_ext有gz hyp为空时的跳过路径，所以只需要擦除gz分区就可以让内核跑在el2上。但在安卓上并非擦除gz分区就可以正常启动到系统，依赖gz hyp服务的厂商内核模块会导致kernel panic反复重启，由于mtk设备历来的ctrl_boot没有修复，这可能会导致无限重启变砖。至于在安卓上如何开启kvm看动态coolapk@六道纸花，可以在主线内核与安卓上都能用kvm。|
 | initramfs | 内嵌于内核镜像，这样可以只刷boot镜像不需要单独刷initrd到别的分区，内嵌使用了zstd压缩尽可能减少内核体积 |
 | 嵌入dtb | 具体实现看倒数1-2条commit，可以在不移植uefi，u-boot等引导程序的情况下让lk直接引导主线内核且内嵌dtb自动忽略lk传递的安卓dtb，不需要动vendor_boot，dtbo存在的dtb，只需要刷入boot分区，内核使用内嵌的dtb启动 |
+
+## NVRAM 缓存填充与 by-partlabel（2026-12-07）
+
+`port_rpc.c` 的 `ccci_nvram_fill_cache()` 只在 modem 第一个 AMMS 请求时执行
+（`md_state` 启动后 ~150 ms，实测 4.736–4.890 s），而 26.10 rootfs 的 udev
+到 6.08 s 才启动、6.4 s 才建 `/dev/disk/by-partlabel/*`。结果每次都
+`nvram: open /dev/disk/by-partlabel/nvram fail -2`（7.3.5 一次启动 78 次、
+0 次成功、之后不再重试），`SMEM_USER_MD_NVRAM_CACHE` 整个启动周期为 0。
+
+initramfs 的 `init-rootfs.c` 现在在 `mdinit_launcher()` 之前用
+`part_by_name("nvram")`（读 `/sys/class/block/*/uevent`，不依赖 udev）在
+devtmpfs 上建 `/dev/disk/by-partlabel/nvram -> /dev/sdX`；`switch_root` 的
+`MS_MOVE /dev` 会把它带进 distro 根，所以 CCIF kworker 的
+`scoped_with_init_fs()` 打开路径时链接已存在。minic 为此加了 `symlinkat`。
+
+判据：`/proc/ccci_dump` 出现 `nvram: /dev/disk/by-partlabel/nvram read=0x…`
+/ `nvram: filled cache len=0x… region=0x…`，`fail -2` 归零。回退：刷回
+`bt/new-boot.img.fix1`（仅 READY 修复）。
+
+对应分析：`mainline/doc/MM_DATA_PLANE_ANALYSIS_20261207.md` §10。
