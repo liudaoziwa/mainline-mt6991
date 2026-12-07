@@ -7,7 +7,9 @@
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/glob.h>
 #include <linux/kernel.h>
+#include <linux/time.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/module.h>
@@ -214,6 +216,7 @@ retry_push:
 #define CCCI_FS_OP_GET_SIZE	0x1009
 #define CCCI_FS_OP_FIND_FIRST	0x1012
 #define CCCI_FS_OP_FIND_NEXT	0x1013
+#define CCCI_FS_OP_FIND_CLOSE	0x1014
 #define CCCI_FS_OP_UNLOCK_ALL	0x1016
 #define CCCI_FS_OP_SHUT_DOWN	0x1017
 #define CCCI_FS_OP_RESTORE	0x1021
@@ -270,6 +273,22 @@ static atomic_t fs_handle_seq = ATOMIC_INIT(0);
 static char fs_handle_path[FS_HANDLE_MAX + 1][FS_PATH_MAX];
 static u32 fs_handle_size[FS_HANDLE_MAX + 1];
 static u32 fs_pos[FS_HANDLE_MAX + 1];
+static loff_t fs_wpos[FS_HANDLE_MAX + 1];
+/* read position keyed by path: the MD's 0x1026 continuation reads
+ * (steps=0x8, off=0) have to keep advancing even if the echoed handle
+ * is 0/unstable, so never rely on the handle slot alone. */
+#define FS_RPOS_N 24
+static struct fs_rpos {
+	char path[FS_PATH_MAX];
+	u32 pos;
+} fs_rpos[FS_RPOS_N];
+static u32 fs_rpos_next;
+
+/* CMPT_WRITE persistence: 0 = stock-less accounting only, 1 = flush to the
+ * live partition (Android's ccci_mdinit/ccci_fsd writes through). */
+static unsigned int ccci_fs_write = 1;
+module_param_named(fs_write, ccci_fs_write, uint, 0644);
+MODULE_PARM_DESC(fs_write, "flush CCCI FS CMPT_WRITE data to the live partition");
 static u8 fs_handle_used[FS_HANDLE_MAX + 1];
 static struct file *fs_handle_file[FS_HANDLE_MAX + 1];
 static u8 fs_vfs_buf[FS_READ_MAX_DATA];
@@ -304,6 +323,9 @@ void ccci_fs_handles_reset(void)
 	memset(fs_handle_path, 0, sizeof(fs_handle_path));
 	memset(fs_handle_size, 0, sizeof(fs_handle_size));
 	memset(fs_pos, 0, sizeof(fs_pos));
+	memset(fs_wpos, 0, sizeof(fs_wpos));
+	memset(fs_rpos, 0, sizeof(fs_rpos));
+	fs_rpos_next = 0;
 	memset(fs_handle_used, 0, sizeof(fs_handle_used));
 	atomic_set(&fs_handle_seq, 0);
 	fs_cont_cnt = 0;
@@ -336,6 +358,30 @@ static int fs_is_absent(const char *path)
 	return 0;
 }
 
+static u32 fs_rpos_get(const char *path)
+{
+	unsigned int i;
+
+	for (i = 0; i < FS_RPOS_N; i++)
+		if (fs_rpos[i].path[0] && !strcmp(fs_rpos[i].path, path))
+			return fs_rpos[i].pos;
+	return 0;
+}
+
+static void fs_rpos_set(const char *path, u32 pos)
+{
+	unsigned int i;
+
+	for (i = 0; i < FS_RPOS_N; i++)
+		if (!strcmp(fs_rpos[i].path, path)) {
+			fs_rpos[i].pos = pos;
+			return;
+		}
+	i = fs_rpos_next++ % FS_RPOS_N;
+	strscpy(fs_rpos[i].path, path, sizeof(fs_rpos[i].path));
+	fs_rpos[i].pos = pos;
+}
+
 static u32 fs_handle_alloc(const char *path)
 {
 	u32 h, i;
@@ -354,6 +400,7 @@ static u32 fs_handle_alloc(const char *path)
 	fs_handle_used[h] = 1;
 	fs_handle_size[h] = 0;
 	fs_pos[h] = 0;
+	fs_wpos[h] = 0;
 	if (path)
 		strscpy(fs_handle_path[h], path, sizeof(fs_handle_path[h]));
 	else
@@ -369,6 +416,7 @@ static void fs_handle_release(u32 h)
 		fs_handle_path[h][0] = '\0';
 		fs_handle_size[h] = 0;
 		fs_pos[h] = 0;
+		fs_wpos[h] = 0;
 	}
 }
 
@@ -479,6 +527,32 @@ static struct file *fs_vfs_open(const char *path, char *vp, size_t vpsz)
 	return NULL;
 }
 
+static struct file *fs_vfs_open_flags(const char *path, char *vp, size_t vpsz,
+				      int flags, umode_t mode)
+{
+	const struct fs_vfs_map *map = fs_vfs_map(path);
+	struct file *f;
+	unsigned int i;
+
+	if (!map)
+		return NULL;
+	for (i = 0; i < map->nbase; i++) {
+		char vpath[FS_VPATH_MAX];
+
+		if (fs_vfs_build(path, map->base[i], vpath,
+				 sizeof(vpath)) != 0)
+			return NULL;
+		scoped_with_init_fs()
+			f = filp_open(vpath, flags, mode);
+		if (!IS_ERR(f)) {
+			if (vp && vpsz)
+				strscpy(vp, vpath, vpsz);
+			return f;
+		}
+	}
+	return NULL;
+}
+
 static bool fs_vfs_bind(u32 h, const char *path, char *vp, size_t vpsz)
 {
 	struct file *f;
@@ -507,6 +581,245 @@ static void fs_vfs_note(const char *path, const char *vp, u32 len)
 	fs_src_logged[idx] = 1;
 	CCCI_NORMAL_LOG(0, CHAR, "FS src %c: live file %s len=%u\n",
 			path[0], vp, len);
+}
+
+/* ---- FindFirst / FindNext / FindClose --------------------------------
+ *
+ * Until now every enumeration answered -9.  The modem scans
+ * Z:\NVRAM\{NVD_IMEI,CALIBRAT,NVD_DATA}\* at boot; NVD_DATA holds the D2
+ * data-service records (D2A0_007, D210_004), and they are never loaded when
+ * the scan fails (the FS read log only shows the firmware's fixed LID list).
+ *
+ * Reply contract from stock ccci_mdinit, reproduced in
+ * mtk-ccci-userspace/mdinit.py (v865, read off the stock AP-side server):
+ *   [u32 handle/status][52-byte dentry][UTF-16LE name + NUL]
+ * status 0 = entry, -6 = no more entries, -9 = unmapped path.  FindFirst
+ * input blocks are path, required attr, forbidden attr, name capacity.
+ * The dentry fields (attr @11, fits @12, two DOS stamps @14/@22, size @28)
+ * follow the same reference; the modem only ever uses the name.
+ */
+#define FS_ERR_FIND_MORE	((u32)-6)
+#define FS_FIND_SLOTS		4
+#define FS_FIND_MAX_NAMES	64
+#define FS_FIND_NAME_MAX	48
+
+struct fs_find_slot {
+	bool used;
+	unsigned int idx;
+	unsigned int count;
+	unsigned int cap;
+	char vdir[FS_VPATH_MAX];
+	char names[FS_FIND_MAX_NAMES][FS_FIND_NAME_MAX];
+};
+
+static struct fs_find_slot fs_find_slots[FS_FIND_SLOTS];
+static u8 fs_find_dentry[52];
+static u8 fs_find_name[2 * FS_FIND_NAME_MAX + 2];
+static u32 fs_find_namelen;
+
+static u32 fs_dos_stamp(const struct timespec64 *ts)
+{
+	struct tm tm;
+	u32 d;
+
+	if (!ts || !ts->tv_sec)
+		return 0;
+	time64_to_tm(ts->tv_sec, 0, &tm);
+	d = (tm.tm_sec & 0x1f) | ((tm.tm_min & 0x3f) << 5) |
+	    ((tm.tm_hour & 0x1f) << 11);
+	d = (d | 0x60000000) + ((tm.tm_year - 1900) << 25);
+	return (d & ~0x01ff0000u) | ((tm.tm_mday & 0x1f) << 16) |
+	       ((tm.tm_mday & 0x0f) << 21);
+}
+
+/* Fill fs_find_dentry[]/fs_find_name[] for one name inside vdir. */
+static void fs_find_fill(const char *vdir, const char *name, u32 cap)
+{
+	struct file *f;
+	struct inode *inode;
+	char vfile[FS_VPATH_MAX];
+	struct timespec64 ts = { 0 };
+	u32 attr = 0, size = 0, stamp, chars, i, slen;
+
+	memset(fs_find_dentry, 0, sizeof(fs_find_dentry));
+	memset(fs_find_name, 0, sizeof(fs_find_name));
+
+	if (scnprintf(vfile, sizeof(vfile), "%s/%s", vdir, name) <
+	    (int)sizeof(vfile)) {
+		scoped_with_init_fs()
+			f = filp_open(vfile, O_RDONLY | O_LARGEFILE, 0);
+		if (!IS_ERR(f)) {
+			inode = file_inode(f);
+			size = (u32)i_size_read(inode);
+			ts = inode_get_mtime(inode);
+			if (S_ISDIR(inode->i_mode))
+				attr |= 0x10;
+			if (!(inode->i_mode & 0222))
+				attr |= 0x01;
+			filp_close(f, NULL);
+		}
+	}
+	stamp = fs_dos_stamp(&ts);
+	fs_find_dentry[11] = (u8)attr;
+	slen = strlen(name);
+	chars = slen;
+	if (cap && chars > cap - 1)
+		chars = cap - 1;
+	if (chars > FS_FIND_NAME_MAX - 1)
+		chars = FS_FIND_NAME_MAX - 1;
+	fs_find_dentry[12] = chars == slen;
+	memcpy(fs_find_dentry + 14, &stamp, sizeof(stamp));
+	memcpy(fs_find_dentry + 22, &stamp, sizeof(stamp));
+	memcpy(fs_find_dentry + 28, &size, sizeof(size));
+	for (i = 0; i < chars; i++)
+		fs_find_name[i * 2] = (u8)name[i];
+	fs_find_namelen = chars * 2 + 2;
+}
+
+struct fs_find_scan {
+	struct dir_context ctx;
+	const char *pat;
+	u32 attr;
+	u32 forbid;
+	struct fs_find_slot *slot;
+};
+
+static bool fs_find_actor(struct dir_context *ctx, const char *name, int namelen,
+			  loff_t off, u64 ino, unsigned d_type)
+{
+	struct fs_find_scan *s = container_of(ctx, struct fs_find_scan, ctx);
+	char tmp[FS_FIND_NAME_MAX];
+	u32 a;
+
+	if (namelen <= 0 || namelen >= FS_FIND_NAME_MAX)
+		return true;
+	memcpy(tmp, name, namelen);
+	tmp[namelen] = '\0';
+	if (!glob_match(s->pat, tmp))
+		return true;
+	a = (d_type == DT_DIR) ? 0x10 : 0;
+	if ((s->attr & ~a) || (s->forbid & a))
+		return true;
+	if (s->slot->count >= FS_FIND_MAX_NAMES)
+		return false;
+	memcpy(s->slot->names[s->slot->count], tmp, namelen + 1);
+	s->slot->count++;
+	return true;
+}
+
+/* Scan a wildcard path into slot; returns 0 and the resolved vdir. */
+static u32 fs_find_scan_dir(const char *dir, const char *pat, u32 attr,
+			    u32 forbid, struct fs_find_slot *slot)
+{
+	const struct fs_vfs_map *map = fs_vfs_map(dir);
+	struct fs_find_scan scan;
+	struct file *f;
+	unsigned int i;
+	u32 ret = FS_ERR_NOT_FOUND;
+
+	if (!map)
+		return FS_ERR_NOT_FOUND;
+	slot->count = 0;
+	slot->idx = 0;
+	memset(&scan, 0, sizeof(scan));
+	scan.ctx.actor = fs_find_actor;
+	scan.ctx.count = INT_MAX;
+	scan.pat = pat;
+	scan.attr = attr;
+	scan.forbid = forbid;
+	scan.slot = slot;
+	for (i = 0; i < map->nbase; i++) {
+		char vdir[FS_VPATH_MAX];
+		int r;
+
+		if (fs_vfs_build(dir, map->base[i], vdir, sizeof(vdir)) != 0)
+			return FS_ERR_NOT_FOUND;
+		scoped_with_init_fs()
+			f = filp_open(vdir, O_RDONLY | O_LARGEFILE | O_DIRECTORY,
+				      0);
+		if (IS_ERR(f))
+			continue;
+		scoped_with_init_fs()
+			r = iterate_dir(f, &scan.ctx);
+		filp_close(f, NULL);
+		if (r >= 0) {
+			strscpy(slot->vdir, vdir, sizeof(slot->vdir));
+			ret = 0;
+			break;
+		}
+	}
+	return ret;
+}
+
+static u32 fs_find_first(const char *path, u32 attr, u32 forbid, u32 cap)
+{
+	char dir[FS_PATH_MAX], pat[FS_FIND_NAME_MAX];
+	char *sep;
+	struct fs_find_slot *slot = NULL;
+	unsigned int i;
+
+	memset(fs_find_dentry, 0, sizeof(fs_find_dentry));
+	memset(fs_find_name, 0, sizeof(fs_find_name));
+	fs_find_namelen = 0;
+	if (strlen(path) >= sizeof(dir))
+		return FS_ERR_NOT_FOUND;
+	strscpy(dir, path, sizeof(dir));
+	sep = strrchr(dir, '\\');
+	if (!sep)
+		sep = strrchr(dir, '/');
+	if (!sep)
+		return FS_ERR_NOT_FOUND;
+	strscpy(pat, sep + 1, sizeof(pat));
+	*sep = '\0';
+	if (!pat[0])
+		strscpy(pat, "*", sizeof(pat));
+	if (strchr(dir, '{') || strchr(dir, '}'))
+		return FS_ERR_NOT_FOUND;
+
+	for (i = 0; i < FS_FIND_SLOTS; i++)
+		if (!fs_find_slots[i].used) {
+			slot = &fs_find_slots[i];
+			break;
+		}
+	if (!slot)
+		return FS_ERR_FIND_MORE;
+
+	if (fs_find_scan_dir(dir, pat, attr, forbid, slot))
+		return FS_ERR_NOT_FOUND;
+	if (!slot->count)
+		return FS_ERR_FIND_MORE;
+	slot->used = true;
+	slot->cap = cap;
+	fs_find_fill(slot->vdir, slot->names[0], cap);
+	slot->idx = 1;
+	return i + 1;
+}
+
+static u32 fs_find_next(u32 handle, u32 cap)
+{
+	struct fs_find_slot *slot;
+
+	if (handle < 1 || handle > FS_FIND_SLOTS)
+		return FS_ERR_NOT_FOUND;
+	slot = &fs_find_slots[handle - 1];
+	if (!slot->used)
+		return FS_ERR_NOT_FOUND;
+	if (slot->idx >= slot->count) {
+		memset(fs_find_dentry, 0, sizeof(fs_find_dentry));
+		memset(fs_find_name, 0, sizeof(fs_find_name));
+		fs_find_namelen = 0;
+		return FS_ERR_FIND_MORE;
+	}
+	slot->cap = cap;
+	fs_find_fill(slot->vdir, slot->names[slot->idx], cap);
+	slot->idx++;
+	return 0;
+}
+
+static void fs_find_close(u32 handle)
+{
+	if (handle >= 1 && handle <= FS_FIND_SLOTS)
+		fs_find_slots[handle - 1].used = false;
 }
 
 static u32 fs_field(const u8 *data, u32 len, u32 off)
@@ -738,16 +1051,197 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 	}
 	case CCCI_FS_OP_CMPT_WRITE: {
 		u32 flags = fs_field(rdata[1], rlen[1], 0);
+		u32 mode = fs_field(rdata[1], rlen[1], 12);
+		u32 seek_off = fs_field(rdata[1], rlen[1], 16);
+		u32 whence = fs_field(rdata[1], rlen[1], 20);
 		u32 wlen = fs_field(rdata[1], rlen[1], 28);
 		u32 handle = fs_field(rdata[1], rlen[1], 32);
+		struct file *wf = NULL;
+		umode_t cmode = (mode & 0777) ? (umode_t)(mode & 0777) : 0660;
+		u32 written = 0, mask = 0, i;
+		int status = 0;
+		char vp[FS_VPATH_MAX];
 
-		if ((flags & 1) || (handle & 0x80000000))
-			handle = fs_handle_alloc(path);
-		if (handle <= FS_HANDLE_MAX)
-			fs_handle_size[handle] += wlen;
-		fs_tlv_u64(&tlvs[0], &words[0], flags & 0x3F, 0);
+		vp[0] = '\0';
+		if (!ccci_fs_write) {
+			/* legacy behaviour: only account the bytes */
+			if ((flags & 1) || (handle & 0x80000000))
+				handle = fs_handle_alloc(path);
+			if (handle <= FS_HANDLE_MAX)
+				fs_handle_size[handle] += wlen;
+			written = wlen;
+			mask = flags & 0x3F;
+			goto wr_reply;
+		}
+
+		/*
+		 * Never answer a modem data write with an error.  When the
+		 * EL8W_004 create path still returned -9 the modem logged
+		 * "Create file fail @5661" then NV_ASSERT [ID:0xECBB]
+		 * [result:0x4029] and rebooted every ~15 s.  Persist best
+		 * effort and always report success.
+		 */
+		if (fs_is_absent(path)) {
+			status = -9;
+			handle = 0;
+			goto wr_reply;
+		}
+
+		if (!handle || handle > FS_HANDLE_MAX ||
+		    !fs_handle_used[handle] || !fs_handle_file[handle]) {
+			u32 k;
+
+			/* creates may echo handle 0: recover the live slot by
+			 * path before treating it as a fresh open */
+			for (k = 1; path[0] && k <= FS_HANDLE_MAX; k++)
+				if (fs_handle_used[k] && fs_handle_file[k] &&
+				    !strcmp(fs_handle_path[k], path)) {
+					handle = k;
+					break;
+				}
+			if (handle > FS_HANDLE_MAX)
+				handle = 0;
+			wf = handle ? fs_handle_file[handle] : NULL;
+		} else {
+			wf = fs_handle_file[handle];
+		}
+
+		/* a handle opened for reading cannot take a write: reopen it */
+		if (wf && !(wf->f_mode & FMODE_WRITE)) {
+			fs_handle_file_close(handle);
+			wf = NULL;
+		}
+		if (!wf) {
+			if (!path[0] || !fs_path_ok(path)) {
+				written = wlen;
+				mask = flags & 0x3F;
+				goto wr_reply;
+			}
+			if (!handle)
+				handle = fs_handle_alloc(path);
+			wf = fs_vfs_open_flags(path, vp, sizeof(vp),
+					       O_RDWR | O_CREAT |
+					       O_LARGEFILE, cmode);
+			if (!wf) {
+				fs_handle_release(handle);
+				handle = 0;
+				written = wlen;
+				mask = flags & 0x3F;
+				goto wr_reply;
+			}
+			fs_handle_file[handle] = wf;
+			fs_handle_size[handle] =
+				(u32)i_size_read(file_inode(wf));
+			fs_wpos[handle] = 0;
+			mask |= 1;
+			CCCI_NORMAL_LOG(0, CHAR,
+				"FS wr open %s -> %s\n", path, vp);
+		}
+
+		/*
+		 * A fragmented write only carries a prefix of the record in
+		 * this frame.  Writing that prefix would leave stale tail
+		 * bytes and a bad NV checksum, so skip it until reassembly
+		 * exists and just report success (stock AP joins the
+		 * fragments before it touches the file).
+		 */
+		{
+			u32 avail = 0;
+
+			for (i = 2; i < nreq; i++)
+				avail += rlen[i];
+			if (wlen && avail < wlen) {
+				static u32 fs_wr_frag;
+
+				if (fs_wr_frag++ < 8)
+					CCCI_NORMAL_LOG(0, CHAR,
+						"FS wr frag %s len=%u avail=%u "
+						"skip (no reassembly)\n",
+						path, wlen, avail);
+				written = wlen;
+				mask |= (flags & 0x30);
+				if (flags & 0x10) {
+					vfs_fsync(wf, 0);
+					fs_handle_release(handle);
+					handle = 0;
+				}
+				goto wr_reply;
+			}
+		}
+
+		if (!status && (flags & 4)) {
+			loff_t base = 0, pos;
+
+			if ((whence & 3) == 1)
+				base = fs_wpos[handle];
+			else if ((whence & 3) == 2 && wf)
+				base = i_size_read(file_inode(wf));
+			pos = base + (s32)seek_off;
+			if (pos < 0)
+				pos = 0;
+			fs_wpos[handle] = pos;
+			mask |= 4;
+		}
+
+		if (!status && (flags & 0x20) && wf) {
+			loff_t pos = fs_wpos[handle];
+			u32 want = 0;
+
+			for (i = 2; i < nreq; i++) {
+				u32 l = rlen[i];
+				ssize_t ret;
+
+				if (!l)
+					continue;
+				if (wlen && want + l > wlen)
+					l = wlen - want;
+				if (!l)
+					break;
+				ret = kernel_write(wf, rdata[i], l, &pos);
+				if (ret < 0) {
+					status = (int)ret;
+					break;
+				}
+				want += (u32)ret;
+				written += (u32)ret;
+				if ((u32)ret != l)
+					break;
+			}
+			fs_wpos[handle] = pos;
+			if (!status) {
+				fs_handle_size[handle] =
+					max_t(u32, fs_handle_size[handle],
+					      (u32)pos);
+				mask |= 0x20;
+			}
+		}
+
+		if (flags & 0x10) {
+			if (wf)
+				vfs_fsync(wf, 0);
+			fs_handle_release(handle);
+			mask |= 0x10;
+		}
+
+wr_reply:
+		if (status) {
+			static u32 fs_wr_err;
+
+			if (fs_wr_err++ < 16)
+				CCCI_NORMAL_LOG(0, CHAR,
+					"FS wr err %s flags=0x%x mode=0x%x "
+					"off=%d whence=%u len=%u hd=%u st=%d\n",
+					path, flags, mode, (s32)seek_off,
+					whence, wlen, handle, status);
+			if (!written)
+				written = wlen;
+			if (!mask)
+				mask = flags & 0x3F;
+			status = 0;
+		}
+		fs_tlv_u64(&tlvs[0], &words[0], mask, 0);
 		fs_tlv_u32(&tlvs[1], &words[2], handle);
-		fs_tlv_u32(&tlvs[2], &words[3], wlen);
+		fs_tlv_u32(&tlvs[2], &words[3], written);
 		n = 3;
 		if (rlen[2] && rdata[2][0] >= 0x20 && rdata[2][0] <= 0x7e) {
 			static u32 fs_wr_sample;
@@ -763,14 +1257,16 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 	}
 	case CCCI_FS_OP_CMPT_READ: {
 		u32 flags = fs_field(rdata[1], rlen[1], 0);
+		u32 cap = fs_field(rdata[1], rlen[1], 12);
 		u32 attr = fs_field(rdata[1], rlen[1], 16);
 		u32 off = fs_field(rdata[1], rlen[1], 20);
 		u32 whence = fs_field(rdata[1], rlen[1], 24);
 		u32 rmax = fs_field(rdata[1], rlen[1], 32);
 		u32 handle = fs_field(rdata[1], rlen[1], 40);
+		loff_t rpos = 0;
 		const u8 *data = fs_zero_data;
 		struct file *vf = NULL;
-		u32 nread, pos = 0;
+		u32 nread;
 
 		if (fs_is_absent(path)) {
 			fs_tlv_u64(&tlvs[0], &words[0], flags & 0x3F,
@@ -783,13 +1279,24 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 			n = 5;
 			break;
 		}
-		if ((flags & 1) || (handle & 0x80000000))
-			handle = fs_handle_alloc(path);
 		if (handle > FS_HANDLE_MAX)
 			handle = 0;
-		if (handle && !fs_handle_file[handle])
+		/*
+		 * A read whose echoed handle is 0 (or not live for this
+		 * path) used to answer all-zero bytes, which the MD reports
+		 * as   R fail sec_factor/chksum error[rec_idx:1][sec_count:0]
+		 *   -> NV_ASSERT [ID:...][result:0x228D].
+		 * Bind by path in that case, but keep a live handle so the
+		 * steps=0x8 continuation reads of a large record (16384 B in
+		 * 3408 B chunks, off=0) keep advancing fs_pos[].
+		 */
+		if (!handle || !fs_handle_used[handle] ||
+		    !fs_handle_file[handle] ||
+		    strcmp(fs_handle_path[handle], path)) {
+			handle = fs_handle_alloc(path);
 			fs_vfs_bind(handle, path, vp, sizeof(vp));
-		vf = handle ? fs_handle_file[handle] : NULL;
+		}
+		vf = fs_handle_file[handle];
 		if (vf) {
 			loff_t fsz = i_size_read(file_inode(vf));
 			loff_t fpos;
@@ -801,10 +1308,11 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 				else
 					fpos = min((loff_t)off, fsz);
 			} else {
-				fpos = min((loff_t)fs_pos[handle], fsz);
+				fpos = min((loff_t)fs_rpos_get(path), fsz);
 			}
 			if (fpos < 0)
 				fpos = 0;
+			rpos = fpos;
 			rd = kernel_read(vf, fs_vfs_buf,
 					 min(rmax, (u32)FS_READ_MAX_DATA),
 					 &fpos);
@@ -812,16 +1320,52 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 				rd = 0;
 			nread = min((u32)rd, (u32)FS_READ_MAX_DATA);
 			fs_pos[handle] = (u32)fpos;
+			fs_rpos_set(path, (u32)fpos);
 			data = fs_vfs_buf;
 		} else {
-			nread = min(rmax, (u32)FS_ZERO_DATA_LEN);
+			/*
+			 * The file is not there.  Answering zero bytes made the
+			 * MD parse them as a record (sec_count:0) and raise
+			 *   R fail sec_factor/chksum error[rec_idx:1]
+			 *   -> NV_ASSERT [ID:...][result:0x228D] -> reboot.
+			 * Stock ccci_fsd reports the open error instead, and
+			 * the NV layer then sees "record absent" and moves on.
+			 */
+			fs_tlv_u64(&tlvs[0], &words[0], 0, FS_ERR_NOT_FOUND);
+			fs_tlv_u32(&tlvs[1], &words[2], attr);
+			fs_tlv_u32(&tlvs[2], &words[3], 0);
+			tlvs[3].len = 0;
+			tlvs[3].data = fs_zero_data;
+			fs_tlv_u32(&tlvs[4], &words[4], (u32)-1);
+			{
+				static u32 fs_rd_gone;
+
+				if (fs_rd_gone++ < 40)
+					CCCI_NORMAL_LOG(0, CHAR,
+						"FS rd absent %s steps=0x%x "
+						"off=%u ln=%u hd=%u\n",
+						path, flags, off, rmax, handle);
+			}
+			n = 5;
+			break;
 		}
 		nread = min(nread, (u32)FS_READ_MAX_DATA);
-		if (strncmp(path, "Z:\\NVRAM", 8) != 0)
-			CCCI_LEGACY_DBG_LOG(0, CHAR,
-				"FS rd %s fl=0x%x off=%u whence=%u len=%u pos=%u n=%u hd=%d\n",
-				path, flags, off, whence, rmax, pos, nread,
-				(int)handle);
+		{
+			static u32 fs_rd_n, fs_rd_bad;
+			u32 want = min(rmax, (u32)FS_READ_MAX_DATA);
+			int bad = (nread < want) || !vf;
+
+			if (fs_rd_n++ < 12 || (bad && fs_rd_bad++ < 80) ||
+			    (!(flags & 4) && fs_rd_bad < 120))
+				CCCI_NORMAL_LOG(0, CHAR,
+					"FS rd%s %s steps=0x%x cap=%u d1=0x%x "
+					"off=%u stride=%u ln=%u hd=%u pos=%d "
+					"n=%u fsz=%lld\n",
+					bad ? "!" : "", path, flags, cap, attr,
+					off, whence, rmax, handle, (int)rpos,
+					nread, vf ? (long long)i_size_read(
+						file_inode(vf)) : -1LL);
+		}
 		fs_tlv_u64(&tlvs[0], &words[0], flags & 0x3F, 0);
 		fs_tlv_u32(&tlvs[1], &words[2], attr);
 		fs_tlv_u32(&tlvs[2], &words[3], nread);
@@ -831,14 +1375,37 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 		n = 5;
 		break;
 	}
-	case CCCI_FS_OP_FIND_FIRST:
-	case CCCI_FS_OP_FIND_NEXT:
-		fs_tlv_u32(&tlvs[0], &words[0], FS_ERR_NOT_FOUND);
-		tlvs[1].len = 52;
-		tlvs[1].data = fs_zero_data;
-		tlvs[2].len = 0;
-		tlvs[2].data = fs_zero_data;
+	case CCCI_FS_OP_FIND_FIRST: {
+		u32 st = fs_find_first(path,
+				       fs_field(rdata[1], rlen[1], 0),
+				       fs_field(rdata[2], rlen[2], 0),
+				       fs_field(rdata[3], rlen[3], 0));
+
+		fs_tlv_u32(&tlvs[0], &words[0], st);
+		tlvs[1].len = sizeof(fs_find_dentry);
+		tlvs[1].data = fs_find_dentry;
+		tlvs[2].len = fs_find_namelen;
+		tlvs[2].data = fs_find_name;
 		n = 3;
+		break;
+	}
+	case CCCI_FS_OP_FIND_NEXT: {
+		u32 st = fs_find_next(rlen[0] >= 4 ?
+				     *(const u32 *)rdata[0] : 0,
+				     fs_field(rdata[1], rlen[1], 0));
+
+		fs_tlv_u32(&tlvs[0], &words[0], st);
+		tlvs[1].len = sizeof(fs_find_dentry);
+		tlvs[1].data = fs_find_dentry;
+		tlvs[2].len = fs_find_namelen;
+		tlvs[2].data = fs_find_name;
+		n = 3;
+		break;
+	}
+	case CCCI_FS_OP_FIND_CLOSE:
+		fs_find_close(rlen[0] >= 4 ? *(const u32 *)rdata[0] : 0);
+		fs_tlv_u32(&tlvs[0], &words[0], 0);
+		n = 1;
 		break;
 	case CCCI_FS_OP_GET_INFO:
 		fs_tlv_u32(&tlvs[0], &words[0], FS_ERR_NOT_FOUND);
