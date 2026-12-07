@@ -286,3 +286,27 @@ devtmpfs 上建 `/dev/disk/by-partlabel/nvram -> /dev/sdX`；`switch_root` 的
 `bt/new-boot.img.fix1`（仅 READY 修复）。
 
 对应分析：`mainline/doc/MM_DATA_PLANE_ANALYSIS_20261207.md` §10。
+
+## CCCI FS 多记录读修复与写穿透（2026-12-07，commit `dba2aae7d`）
+
+`port_char.c` 的 `0x1026 CMPT_READ` 有三个问题，合起来让 modem 把所有
+**多记录 NV LID** 判定为坏记录并 `NV_ASSERT 0x228D` 重启（15s 循环）：
+
+1. 描述符只有 40 字节，`+40` 取到的 handle 经常是 0，responder 于是回
+   全 0 → `R fail sec_factor/chksum error[rec_idx:1][sec_count:0]`；
+2. 大记录用 `steps=0x8`（无 seek、off=0）分块续读，位置必须由 AP 续接，
+   分块大小 = `FS_READ_MAX_DATA`(3408)；
+3. 文件不存在时回 0 字节同样被当成坏记录，stock 回 `-9`（record absent）。
+
+修法：句柄不可用/不属于该 path 就按 path 重新打开；读位置按 path 记
+（`fs_rpos[]`）+ 句柄记；缺文件回 `-ENOENT`。实测一次启动
+`chksum error 0`、`NV_ASSERT 0`，`md_state` 稳定在 4。
+
+另加 `CMPT_WRITE` 写穿透（`fs_write=1`，`/sys/module/ccci_port/parameters/fs_write`）：
+按 stock descriptor 语义 open/seek/write/fsync/close，只读句柄先重开 `O_RDWR`，
+**永不向 modem 回负错误**（`-9` → "Create file fail @5661" → `NV_ASSERT
+0xECBB/0x4029` 重启），分片写（`wlen` > 本帧负载）不落盘以免留下半条记录。
+`fs_write=0` 退回原来的只记账行为。
+
+证据与 DATA_ACT 矩阵：`mainline/doc/MM_DATA_PLANE_ANALYSIS_20261207.md`
+§10.9–§10.12。
