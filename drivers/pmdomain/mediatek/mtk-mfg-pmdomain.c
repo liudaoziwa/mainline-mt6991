@@ -288,6 +288,9 @@ struct mtk_mfg {
 	struct mutex opp_lock;
 	int requested_opp;
 	int opp_error;
+	/* Re-asserts the OPP after the GPUEB drops it while idle. */
+	struct delayed_work opp_sync_work;
+	unsigned int opp_sync_tries;
 	/* Serialises synchronous gpufreq IPI transactions. */
 	struct mutex ipi_lock;
 };
@@ -542,15 +545,12 @@ static unsigned int mtk_mfg_stack_idx_for_gpu(struct mtk_mfg *mfg,
 	return mfg->num_stack_opps - 1;
 }
 
-static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
+/* Build and send the GPU/stack OPP commit. Caller must hold opp_lock. */
+static int mtk_mfg_commit_oppidx_locked(struct mtk_mfg *mfg,
+				       unsigned int opp_idx)
 {
 	struct mtk_mfg_ipi_msg msg = {};
 	unsigned int stack_idx;
-	int ret;
-
-	if (opp_idx >= mfg->num_gpu_opps ||
-	    (mfg->variant->stack_dvfs && opp_idx >= mfg->num_stack_opps))
-		return -EINVAL;
 
 	if (mfg->variant->stack_dvfs) {
 		/* Each firmware level describes a GPU/stack pair. */
@@ -565,10 +565,68 @@ static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
 		msg.u.dual_commit.stack_oppidx = stack_idx;
 	}
 
+	return mtk_mfg_send_ipi(mfg, &msg);
+}
+
+/*
+ * The GPUEB keeps its own idle state: an OPP commit issued while the GPU is
+ * idle can be dropped, leaving the hardware at the lowest OPP even though
+ * devfreq still asks for a higher one.  Re-assert the requested level until
+ * the firmware reports the same index.  Commits only happen while the two
+ * differ, so a steady state costs two MMIO reads per tick.
+ */
+#define MTK_MFG_OPP_SYNC_MS	200
+
+static void mtk_mfg_opp_sync_work(struct work_struct *work)
+{
+	struct mtk_mfg *mfg = container_of(to_delayed_work(work),
+					   struct mtk_mfg, opp_sync_work);
+	int opp;
+
 	mutex_lock(&mfg->opp_lock);
-	ret = mtk_mfg_send_ipi(mfg, &msg);
-	mfg->requested_opp = opp_idx;
+	opp = mfg->requested_opp;
+	if (mfg->pd.status == GENPD_STATE_ON && opp >= 0 &&
+	    opp < mfg->num_gpu_opps) {
+		u32 hw = readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX);
+
+		if (hw == (u32)opp) {
+			mfg->opp_sync_tries = 0;
+		} else {
+			/* Try immediately, then once every 10 ticks (2 s) so a
+			 * clamped or dropped level is still re-asserted later
+			 * without hammering the firmware. */
+			if ((mfg->opp_sync_tries % 10) == 0) {
+				mfg->opp_error =
+					mtk_mfg_commit_oppidx_locked(mfg, opp);
+				if (!mfg->opp_error)
+					dev_dbg(&mfg->pdev->dev,
+						"re-asserted OPP %d (hw=%u)\n",
+						opp, hw);
+			}
+			mfg->opp_sync_tries++;
+		}
+	}
+	mutex_unlock(&mfg->opp_lock);
+
+	schedule_delayed_work(&mfg->opp_sync_work,
+			      msecs_to_jiffies(MTK_MFG_OPP_SYNC_MS));
+}
+
+static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
+{
+	int ret;
+
+	if (opp_idx >= mfg->num_gpu_opps ||
+	    (mfg->variant->stack_dvfs && opp_idx >= mfg->num_stack_opps))
+		return -EINVAL;
+
+	mutex_lock(&mfg->opp_lock);
+	ret = mtk_mfg_commit_oppidx_locked(mfg, opp_idx);
 	mfg->opp_error = ret;
+	if (!ret) {
+		mfg->requested_opp = opp_idx;
+		mfg->opp_sync_tries = 0;
+	}
 	mutex_unlock(&mfg->opp_lock);
 	if (ret) {
 		dev_err(&mfg->pdev->dev, "Failed to set OPP %u: %pe\n",
@@ -577,7 +635,9 @@ static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
 	}
 	dev_dbg(&mfg->pdev->dev, "requested OPP %u: GPU=%lu stack=%lu Hz\n",
 		opp_idx, mfg->gpu_opps[opp_idx].freq,
-		mfg->num_stack_opps ? mfg->stack_opps[stack_idx].freq : 0);
+		mfg->num_stack_opps ?
+			mfg->stack_opps[mfg->variant->stack_dvfs ? opp_idx :
+				mtk_mfg_stack_idx_for_gpu(mfg, opp_idx)].freq : 0);
 
 	return 0;
 }
@@ -1127,6 +1187,7 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 	mfg->variant = data;
 	mutex_init(&mfg->ipi_lock);
 	mutex_init(&mfg->opp_lock);
+	INIT_DELAYED_WORK(&mfg->opp_sync_work, mtk_mfg_opp_sync_work);
 	mfg->requested_opp = -1;
 
 	dev_set_drvdata(dev, mfg);
@@ -1213,6 +1274,9 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 		goto err_free_mbox;
 	}
 
+	schedule_delayed_work(&mfg->opp_sync_work,
+			      msecs_to_jiffies(MTK_MFG_OPP_SYNC_MS));
+
 	ret = mtk_mfg_init_shared_mem(mfg);
 	if (ret) {
 		dev_err_probe(dev, ret, "Couldn't initialize EB shared memory\n");
@@ -1278,6 +1342,8 @@ MODULE_DEVICE_TABLE(of, mtk_mfg_of_match);
 static void mtk_mfg_remove(struct platform_device *pdev)
 {
 	struct mtk_mfg *mfg = dev_get_drvdata(&pdev->dev);
+
+	cancel_delayed_work_sync(&mfg->opp_sync_work);
 
 	if (mtk_mfg_is_powered_on(mfg))
 		mtk_mfg_power_off(&mfg->pd);
