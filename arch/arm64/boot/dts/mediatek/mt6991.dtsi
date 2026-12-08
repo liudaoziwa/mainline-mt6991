@@ -224,17 +224,22 @@
 
 		/*
 		 * CPU DVFS: one performance domain per cluster (A720 / X4 /
-		 * X925).  The mainline mediatek-cpufreq-hw driver reads the
-		 * frequency LUT straight from these registers and writes the
-		 * performance state back; the SoC's hardware DVFS takes care
-		 * of the voltage.
+		 * X925).  MCUPM firmware (loaded by ATF before the kernel
+		 * boots) is the actual DVFS executor on MT6991: it maintains
+		 * the frequency LUT and performs the voltage (MT6316 VPROC /
+		 * MT6363 VSRAM) sequencing.  The kernel only writes per-CPU
+		 * frequency requests into the FDVFS registers (units of
+		 * 26 kHz); the CSRAM mailbox path (REG_FREQ_PERF_STATE) is
+		 * not honoured by the firmware on this SoC.
 		 */
-		performance: performance-controller@c2c0f20 {
-			compatible = "mediatek,cpufreq-hw";
-			reg = <0x0 0xc2c0f20 0x0 0x120>,
+		performance: performance-controller@c220400 {
+			compatible = "mediatek,mt6991-cpufreq-hw";
+			reg = <0x0 0xc220400 0x0 0x20>,
+			      <0x0 0xc2c0f20 0x0 0x120>,
 			      <0x0 0xc2c1040 0x0 0x120>,
 			      <0x0 0xc2c1160 0x0 0x120>;
-			reg-names = "performance-domain0",
+			reg-names = "fdvfs",
+				    "performance-domain0",
 				    "performance-domain1",
 				    "performance-domain2";
 			#performance-domain-cells = <1>;

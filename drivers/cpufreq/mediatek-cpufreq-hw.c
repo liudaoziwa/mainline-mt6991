@@ -56,6 +56,7 @@ struct mtk_cpufreq_variant {
 	int (*init)(struct mtk_cpufreq_priv *priv);
 	const u16 reg_offsets[REG_ARRAY_SIZE];
 	const bool is_hybrid_dvfs;
+	const bool get_freq_from_fdvfs;
 };
 
 static const struct mtk_cpufreq_variant cpufreq_mtk_base_variant = {
@@ -90,6 +91,53 @@ static const struct mtk_cpufreq_variant cpufreq_mtk_mt8196_variant = {
 		[REG_FREQ_LATENCY]	= 0x114,
 	},
 	.is_hybrid_dvfs = true,
+};
+
+/*
+ * MT6991: same hybrid DVFS layout as MT8196 (FDVFS per-CPU request registers
+ * handled by MCUPM firmware), but the CSRAM mailbox at REG_FREQ_PERF_STATE is
+ * not maintained by the firmware on this SoC, so the current frequency must
+ * be read back from the FDVFS registers (units of 26 kHz, written back by
+ * MCUPM with the applied frequency).
+ */
+static int mtk_cpufreq_hw_mt6991_init(struct mtk_cpufreq_priv *priv)
+{
+	priv->fdvfs = devm_of_iomap(priv->dev, priv->dev->of_node, 0, NULL);
+	if (IS_ERR(priv->fdvfs))
+		return dev_err_probe(priv->dev, PTR_ERR(priv->fdvfs),
+				     "failed to get fdvfs iomem\n");
+
+	return 0;
+}
+
+static unsigned int mtk_cpufreq_hw_mt6991_get(struct cpufreq_policy *policy)
+{
+	struct mtk_cpufreq_domain *data = policy->driver_data;
+	struct mtk_cpufreq_priv *priv = data->parent;
+	unsigned int freq;
+	unsigned int cpu;
+
+	for_each_cpu(cpu, policy->real_cpus) {
+		freq = readl_relaxed(priv->fdvfs + cpu * 4) * FDVFS_FDIV_HZ;
+		if (freq)
+			return freq;
+	}
+
+	return policy->freq_table[0].frequency;
+}
+
+static const struct mtk_cpufreq_variant cpufreq_mtk_mt6991_variant = {
+	.init = mtk_cpufreq_hw_mt6991_init,
+	.reg_offsets = {
+		[REG_FREQ_LUT_TABLE]	= 0x0,
+		[REG_FREQ_ENABLE]	= 0x84,
+		[REG_FREQ_PERF_STATE]	= 0x88,
+		[REG_FREQ_HW_STATE]	= 0x8c,
+		[REG_EM_POWER_TBL]	= 0x90,
+		[REG_FREQ_LATENCY]	= 0x114,
+	},
+	.is_hybrid_dvfs = true,
+	.get_freq_from_fdvfs = true,
 };
 
 static int __maybe_unused
@@ -160,6 +208,9 @@ static unsigned int mtk_cpufreq_hw_get(unsigned int cpu)
 		return 0;
 
 	data = policy->driver_data;
+
+	if (data->parent->variant->get_freq_from_fdvfs)
+		return mtk_cpufreq_hw_mt6991_get(policy);
 
 	index = readl_relaxed(data->reg_bases[REG_FREQ_PERF_STATE]);
 	index = min(index, LUT_MAX_ENTRIES - 1);
@@ -423,6 +474,7 @@ static void mtk_cpufreq_hw_driver_remove(struct platform_device *pdev)
 static const struct of_device_id mtk_cpufreq_hw_match[] = {
 	{ .compatible = "mediatek,cpufreq-hw", .data = &cpufreq_mtk_base_variant },
 	{ .compatible = "mediatek,mt8196-cpufreq-hw", .data = &cpufreq_mtk_mt8196_variant },
+	{ .compatible = "mediatek,mt6991-cpufreq-hw", .data = &cpufreq_mtk_mt6991_variant },
 	{}
 };
 MODULE_DEVICE_TABLE(of, mtk_cpufreq_hw_match);
