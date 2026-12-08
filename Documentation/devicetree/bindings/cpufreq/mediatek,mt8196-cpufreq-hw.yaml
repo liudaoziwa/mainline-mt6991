@@ -15,7 +15,9 @@ description:
 
 properties:
   compatible:
-    const: mediatek,mt8196-cpufreq-hw
+    enum:
+      - mediatek,mt8196-cpufreq-hw
+      - mediatek,mt6991-cpufreq-hw
 
   reg:
     items:
