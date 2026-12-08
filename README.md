@@ -310,3 +310,22 @@ devtmpfs 上建 `/dev/disk/by-partlabel/nvram -> /dev/sdX`；`switch_root` 的
 
 证据与 DATA_ACT 矩阵：`mainline/doc/MM_DATA_PLANE_ANALYSIS_20261207.md`
 §10.9–§10.12。
+
+## 基带数据面暂停 + md* 只读探针已作废（2026-12-08）
+
+数据上网（`DATA_ACT`/ccmni）方向按用户要求暂停，分析结论与恢复步骤见
+`mainline/doc/MM_DATA_PLANE_ANALYSIS_20261207.md` 顶部「⏸ 当前状态」、
+§10.27–§10.28 以及 `mainline/doc/MM_DATA_ACT_ROUNDS.md` Round 20。
+本树的内核代码没有改动，`HEAD` 仍是 `52d7b855d`（含 `dba2aae7d` 的 CCCI FS
+多记录读修复 + 写穿透、`158dc389e` 的 7.3 VFS READY 修复）。
+
+**5 个一次性实验模块（`mdpeek`/`mdram`/`mdram2`/`mdram3`/`mdram4`）
+已经移出本树**，源码归档在 `/a/modem-work/archive/md-ram-probe-20261208/`
+（2026-12-08 清理，树内不再有 `drivers/misc/md*` 目录，`git status` 干净）。
+它们是"从 AP 侧只读 peek modem 私有 RAM"的探针：
+
+- 从未接入 `drivers/misc/Makefile`；
+- 结论是**此路不通**：MT6991 用 EMI-MPU 保护 modem 私有 RAM，7 种映射
+  （`ccci_map_phy_addr`/`memremap WB|WC`/`__va`/`ioremap`/`ioremap_cache`/
+  `ioremap_wt`）全部 EFAULT，且强行访问会让内核致命错误并自动重启（实测 2 次）；
+- 树内只保留说明 `drivers/misc/MD-RAM-PROBE-READONLY.md`。**不要 enable、不要再上机加载。**
