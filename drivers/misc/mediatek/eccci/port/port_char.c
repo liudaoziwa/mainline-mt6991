@@ -286,7 +286,7 @@ static u32 fs_rpos_next;
 
 /* CMPT_WRITE persistence: 0 = stock-less accounting only, 1 = flush to the
  * live partition (Android's ccci_mdinit/ccci_fsd writes through). */
-static unsigned int ccci_fs_write = 1;
+static unsigned int ccci_fs_write;   /* default 0: accounting only; enable with ccci_port.fs_write=1 */
 module_param_named(fs_write, ccci_fs_write, uint, 0644);
 MODULE_PARM_DESC(fs_write, "flush CCCI FS CMPT_WRITE data to the live partition");
 static u8 fs_handle_used[FS_HANDLE_MAX + 1];
@@ -1010,13 +1010,25 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 			break;
 		}
 		h = fs_handle_alloc(path);
-		if (fs_vfs_bind(h, path, vp, sizeof(vp))) {
-			fs_vfs_note(path, vp, fs_handle_size[h]);
-			if (path[0] == 'T')
-				CCCI_LEGACY_DBG_LOG(0, CHAR,
-					"FS open OK %s len=%u\n",
-					path, fs_handle_size[h]);
+		if (!fs_vfs_bind(h, path, vp, sizeof(vp))) {
+			/* Stock ccci_fsd answers -ENOENT when the path is missing;
+		 * handing back a handle for a file that is not there makes the
+		 * MD believe the factory log / NV record exists, pick a
+		 * different init branch and never reach init_index 12
+		 * (X:\DEV_INFO -> SST_Verify_HRID), so it asserts in a
+		 * ~28 s restart loop and never becomes READY.  Verified against
+		 * a working MD trace, where the same open answered hd:-9.
+		 */
+			fs_handle_release(h);
+			fs_tlv_u32(&tlvs[0], &words[0], FS_ERR_NOT_FOUND);
+			n = 1;
+			break;
 		}
+		fs_vfs_note(path, vp, fs_handle_size[h]);
+		if (path[0] == 'T')
+			CCCI_LEGACY_DBG_LOG(0, CHAR,
+				"FS open OK %s len=%u\n",
+				path, fs_handle_size[h]);
 		fs_tlv_u32(&tlvs[0], &words[0], h);
 		n = 1;
 		break;
