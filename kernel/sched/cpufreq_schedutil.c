@@ -13,6 +13,16 @@
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
 	unsigned int		rate_limit_us;
+	/*
+	 * Hold the current frequency for this long after a high-frequency
+	 * request before allowing a downward change.  0 (default) keeps the
+	 * stock behaviour.  Short bursty workloads repeatedly drop the
+	 * utilization to zero between bursts; without stickiness the
+	 * frequency collapses between them and each burst pays the ramp-up
+	 * again.
+	 */
+	unsigned int		down_stickiness_us;
+	unsigned int		sticky_min_freq;
 };
 
 struct sugov_policy {
@@ -26,6 +36,8 @@ struct sugov_policy {
 	s64			freq_update_delay_ns;
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
+	u64			last_high_freq_time;
+	unsigned int		sticky_min_freq;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
@@ -135,6 +147,15 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 				   unsigned int next_freq)
 {
+	struct sugov_tunables *tunables = sg_policy->tunables;
+
+	/*
+	 * Track when the policy last requested a high frequency so the
+	 * down_stickiness window can be honoured below.
+	 */
+	if (next_freq >= sg_policy->sticky_min_freq)
+		sg_policy->last_high_freq_time = time;
+
 	if (sg_policy->need_freq_update) {
 		sg_policy->need_freq_update = false;
 		/*
@@ -151,6 +172,21 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 	} else if (sg_policy->next_freq == next_freq) {
 		return false;
 	}
+
+	/*
+	 * Downward stickiness: keep the current frequency for
+	 * down_stickiness_us after the last high-frequency request.  Bursty
+	 * single-thread workloads momentarily report zero utilization
+	 * between bursts; without this the frequency collapses and every
+	 * burst pays the ramp-up.  Limits changes (need_freq_update) bypass
+	 * the hold so policy clamps still apply immediately.
+	 */
+	if (tunables->down_stickiness_us && next_freq < sg_policy->next_freq &&
+	    next_freq < tunables->sticky_min_freq &&
+	    sg_policy->last_high_freq_time &&
+	    time - sg_policy->last_high_freq_time <
+	    (u64)tunables->down_stickiness_us * NSEC_PER_USEC)
+		return false;
 
 	sg_policy->next_freq = next_freq;
 	sg_policy->last_freq_update_time = time;
@@ -638,8 +674,63 @@ rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 
 static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
 
+static ssize_t down_stickiness_us_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sysfs_emit(buf, "%u\n", tunables->down_stickiness_us);
+}
+
+static ssize_t
+down_stickiness_us_store(struct gov_attr_set *attr_set, const char *buf,
+			 size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int down_stickiness_us;
+
+	if (kstrtouint(buf, 10, &down_stickiness_us))
+		return -EINVAL;
+
+	tunables->down_stickiness_us = down_stickiness_us;
+
+	return count;
+}
+
+static struct governor_attr down_stickiness_us =
+	__ATTR_RW(down_stickiness_us);
+
+static ssize_t sticky_min_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return sysfs_emit(buf, "%u\n", tunables->sticky_min_freq);
+}
+
+static ssize_t
+sticky_min_freq_store(struct gov_attr_set *attr_set, const char *buf,
+		      size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	struct sugov_policy *sg_policy;
+	unsigned int sticky_min_freq;
+
+	if (kstrtouint(buf, 10, &sticky_min_freq))
+		return -EINVAL;
+
+	tunables->sticky_min_freq = sticky_min_freq;
+
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+		sg_policy->sticky_min_freq = sticky_min_freq;
+
+	return count;
+}
+
+static struct governor_attr sticky_min_freq = __ATTR_RW(sticky_min_freq);
+
 static struct attribute *sugov_attrs[] = {
 	&rate_limit_us.attr,
+	&down_stickiness_us.attr,
+	&sticky_min_freq.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(sugov);
@@ -807,6 +898,10 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
+	tunables->down_stickiness_us = 0;
+	tunables->sticky_min_freq = 0;
+	sg_policy->sticky_min_freq = 0;
+	sg_policy->last_high_freq_time = 0;
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
@@ -879,6 +974,8 @@ static int sugov_start(struct cpufreq_policy *policy)
 	sg_policy->work_in_progress		= false;
 	sg_policy->limits_changed		= false;
 	sg_policy->cached_raw_freq		= 0;
+	sg_policy->last_high_freq_time		= 0;
+	sg_policy->sticky_min_freq		= sg_policy->tunables->sticky_min_freq;
 
 	sg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
 
