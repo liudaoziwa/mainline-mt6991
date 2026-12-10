@@ -5,10 +5,12 @@
 
 #include <linux/cdev.h>
 #include <linux/device.h>
+#include <linux/fcntl.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/glob.h>
 #include <linux/kernel.h>
+#include <linux/namei.h>
 #include <linux/time.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
@@ -213,7 +215,9 @@ retry_push:
  */
 #define CCCI_FS_OP_OPEN		0x1001
 #define CCCI_FS_OP_CLOSE	0x1005
+#define CCCI_FS_OP_CREATE_DIR	0x1007
 #define CCCI_FS_OP_GET_SIZE	0x1009
+#define CCCI_FS_OP_GET_ATTR	0x1010
 #define CCCI_FS_OP_FIND_FIRST	0x1012
 #define CCCI_FS_OP_FIND_NEXT	0x1013
 #define CCCI_FS_OP_FIND_CLOSE	0x1014
@@ -222,6 +226,8 @@ retry_push:
 #define CCCI_FS_OP_RESTORE	0x1021
 #define CCCI_FS_OP_CMPT_WRITE	0x1024
 #define CCCI_FS_OP_GET_INFO	0x1025
+#define CCCI_FS_OP_MOVE		0x100c
+#define CCCI_FS_OP_DELETE	0x100f
 #define CCCI_FS_OP_CMPT_READ	0x1026
 
 #define CCCI_FS_MAX_REQ_TLV	4
@@ -264,9 +270,14 @@ struct fs_tlv {
  * that is missing on the partition answers -9 exactly like stock.
  */
 
-static const char * const fs_absent[] = {
-	"X:\\nv_config",
-};
+/*
+ * Paths that are absent on real hardware as well, and which the responder must
+ * keep answering -9 for.  X:\nv_config used to be listed here, but the modem
+ * opens it with FS_CREATE after init_index 11 -- stock creates it, so the plain
+ * open path has to be reachable (see fs_vfs_bind()).
+ */
+static const char * const fs_absent[] = { NULL };
+static int fs_open_log = 64;
 
 static const u8 fs_zero_data[FS_ZERO_DATA_LEN];
 static atomic_t fs_handle_seq = ATOMIC_INIT(0);
@@ -286,9 +297,26 @@ static u32 fs_rpos_next;
 
 /* CMPT_WRITE persistence: 0 = stock-less accounting only, 1 = flush to the
  * live partition (Android's ccci_mdinit/ccci_fsd writes through). */
-static unsigned int ccci_fs_write;   /* default 0: accounting only; enable with ccci_port.fs_write=1 */
+static unsigned int ccci_fs_write = 1;   /* commit MD NV writes; 0 = accounting only (breaks MD read-back) */
 module_param_named(fs_write, ccci_fs_write, uint, 0644);
 MODULE_PARM_DESC(fs_write, "flush CCCI FS CMPT_WRITE data to the live partition");
+
+/*
+ * Two op-level behaviours that used to be faked, kept switchable so they can
+ * be A/B'd on the device without a rebuild (see MODEM-NOT-READY §18):
+ *   attr_check  0x1010 GetAttributes answers whether the path exists instead
+ *               of a blanket status 0.
+ *   create_dir  0x1007 CreateDir really mkdirs inside the mapped drive,
+ *               instead of answering success and creating nothing.
+ */
+static unsigned int ccci_fs_attr_check = 1;
+module_param_named(attr_check, ccci_fs_attr_check, uint, 0644);
+MODULE_PARM_DESC(attr_check, "0x1010 GetAttributes: 1 = report existence, 0 = old blanket status 0");
+
+static unsigned int ccci_fs_create_dir = 1;
+module_param_named(create_dir, ccci_fs_create_dir, uint, 0644);
+MODULE_PARM_DESC(create_dir, "0x1007 CreateDir: 1 = real mkdir, 0 = old bare status 0");
+
 static u8 fs_handle_used[FS_HANDLE_MAX + 1];
 static struct file *fs_handle_file[FS_HANDLE_MAX + 1];
 static u8 fs_vfs_buf[FS_READ_MAX_DATA];
@@ -343,19 +371,76 @@ static void fs_path_ascii(const u8 *utf16, u32 len, char *out, u32 outsz)
 	out[n] = '\0';
 }
 
+/* the modem sometimes spells a path with a doubled separator
+ * ("Z:\NVRAM\NVD_IMEI\\NV01_000"); collapse them so handle lookups, the
+ * bin-region suffix match and the logs all see one canonical string
+ */
+static void fs_path_clean(char *p)
+{
+	char *d = p;
+
+	if (!p || !*p)
+		return;
+	while (p[0]) {
+		*d++ = p[0];
+		if (p[0] == '\\')
+			while (p[1] == '\\')
+				p++;
+		p++;
+	}
+	*d = '\0';
+}
+
+static bool fs_drive_known(char d);
+
+/*
+ * A real request always starts "<drive>:\\".  A continuation fragment of a
+ * chunked 0x1024 has record bytes there instead, which is what this test is
+ * for -- but it used to accept only X:/Y:/Z:, so a genuine CMPT_WRITE to T: or
+ * S: was misfiled as a fragment by port_fs_dispatch() and dropped *without a
+ * reply*, leaving the MD waiting on an FS round trip it can only escape by
+ * asserting.  The MD does write outside X:/Z: on stock (nvcfg/mdota/nv/* is
+ * rewritten every boot), so accept every drive ccci_mdinit maps.
+ */
 static bool fs_path_ok(const char *p)
 {
-	return (p[0] == 'X' || p[0] == 'Z') && p[1] == ':' && p[2] == '\\';
+	return p[1] == ':' && p[2] == '\\' && fs_drive_known(p[0]);
 }
 
 static int fs_is_absent(const char *path)
 {
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(fs_absent); i++)
+	for (i = 0; i < ARRAY_SIZE(fs_absent); i++) {
+		if (!fs_absent[i])
+			break;
 		if (!strcmp(fs_absent[i], path))
 			return 1;
+	}
 	return 0;
+}
+
+/*
+ * The modem writes its own diagnostics (nv_boot_trace, nv_mini_dump, the
+ * factory/NVRA logs) through the very same 0x1024 CMPT_WRITE path it uses for
+ * NV records.  Those are not NV state -- they are the only view we have of why
+ * the MD aborted -- so they are allowed to land even when write-through is
+ * off.  NV records (Z:\NVRAM\*, X:/Y: LIDs, BITMAP, ...) still need
+ * ccci_port.fs_write=1, because our create/delete semantics are not complete
+ * enough to let the modem rewrite them safely.
+ */
+static bool fs_wr_log_path(const char *path)
+{
+	static const char * const names[] = { "nv_boot_trace", "nv_mini_dump" };
+	size_t l = strlen(path);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++)
+		if (strstr(path, names[i]))
+			return true;
+	if (strstr(path, "nv_config"))
+		return true;
+	return l > 4 && !strcmp(path + l - 4, ".log");
 }
 
 static u32 fs_rpos_get(const char *path)
@@ -437,6 +522,7 @@ static void fs_handle_release(u32 h)
 #define FS_VPATH_MAX	256
 
 struct fs_vfs_map {
+	char drive;
 	const char * const *base;
 	unsigned int nbase;
 };
@@ -445,30 +531,104 @@ static const char * const fs_vfs_x[] = {
 	"/mnt/vendor/protect_f/md", "/mnt/vendor/protect_s/md",
 	"/newroot/mnt/vendor/protect_f/md", "/newroot/mnt/vendor/protect_s/md",
 };
+/* Y: is protect2.  The modem mirrors every X: LID onto Y: with FS_OP_MOVE
+ * (0x100c); with Y: unmapped the mirror silently diverged (MTBT_000 differed
+ * between the two partitions) and nvram_integrity_check asserted.
+ */
+static const char * const fs_vfs_y[] = {
+	"/mnt/vendor/protect_s/md", "/newroot/mnt/vendor/protect_s/md",
+};
 static const char * const fs_vfs_z[] = {
 	"/mnt/vendor/nvdata/md", "/newroot/mnt/vendor/nvdata/md",
 };
 static const char * const fs_vfs_t[] = {
 	"/mnt/vendor/mdota", "/newroot/mnt/vendor/mdota",
 };
+static const char * const fs_vfs_s[] = {
+	"/mnt/vendor/nvcfg", "/newroot/mnt/vendor/nvcfg",
+};
+static const char * const fs_vfs_o[] = {
+	"/mnt/vendor/md_sec", "/newroot/mnt/vendor/md_sec",
+};
+static const char * const fs_vfs_v[] = {
+	"/mnt/vendor/nvdata/md_cmn", "/newroot/mnt/vendor/nvdata/md_cmn",
+};
+static const char * const fs_vfs_w[] = {
+	"/vendor/firmware", "/newroot/vendor/firmware", "/lib/firmware",
+};
+static const char * const fs_vfs_r[] = {
+	"/vendor/etc/md", "/newroot/vendor/etc/md",
+};
+static const char * const fs_vfs_q[] = {
+	"/data/vendor_de/md", "/newroot/data/vendor_de/md",
+};
+static const char * const fs_vfs_u[] = {
+	"/data/vendor/mdlpm", "/newroot/data/vendor/mdlpm",
+};
+static const char * const fs_vfs_m[] = {
+	"/data/vendor/olog", "/newroot/data/vendor/olog",
+};
+
+/*
+ * The drive table, read out of stock ccci_mdinit itself: the letters are
+ * matched at .text 0x25ed0..0x260d0 ("Z:".."M:" as a u16 prefix) and index a
+ * 12-entry table of inline base paths (.data 0x38200, stride 0x24).
+ *
+ *   Z -> /mnt/vendor/nvdata/md      X -> /mnt/vendor/protect_f/md
+ *   Y -> /mnt/vendor/protect_s/md   W -> /vendor/firmware
+ *   V -> /mnt/vendor/nvdata/md_cmn  U -> /data/vendor/mdlpm
+ *   T -> /vendor/etc/mdota          S -> /mnt/vendor/nvcfg
+ *   R -> /vendor/etc/md             Q -> /data/vendor_de/md
+ *   O -> /mnt/vendor/md_sec         M -> /data/vendor/olog
+ *
+ * (T: is served from /mnt/vendor/mdota here because that is the mount point
+ * init-rootfs gives the mcf_ota_a partition; /vendor/etc/mdota is a symlink
+ * to it on stock.)
+ *
+ * S: was the gap that mattered most: nvcfg is not mdota, it is the modem's own
+ * NV item store.  /mnt/vendor/nvcfg/mdota/nv/<decimal-lid>_<idx> is written by
+ * the MD on every Android boot and read back on the next one (captured
+ * 2026-12-10 22:56: 149_0 22408 B, 159_0 6408 B, both freshly rewritten by
+ * that boot).  The census showed the MD asking for S:\mdota\nv\{149,156}_0
+ * 102 times per boot and always getting -9, because this table had no 'S'.
+ */
+static const struct fs_vfs_map fs_vfs_maps[] = {
+	{ 'Z', fs_vfs_z, ARRAY_SIZE(fs_vfs_z) },
+	{ 'X', fs_vfs_x, ARRAY_SIZE(fs_vfs_x) },
+	{ 'Y', fs_vfs_y, ARRAY_SIZE(fs_vfs_y) },
+	{ 'T', fs_vfs_t, ARRAY_SIZE(fs_vfs_t) },
+	{ 'S', fs_vfs_s, ARRAY_SIZE(fs_vfs_s) },
+	{ 'O', fs_vfs_o, ARRAY_SIZE(fs_vfs_o) },
+	{ 'V', fs_vfs_v, ARRAY_SIZE(fs_vfs_v) },
+	{ 'W', fs_vfs_w, ARRAY_SIZE(fs_vfs_w) },
+	{ 'R', fs_vfs_r, ARRAY_SIZE(fs_vfs_r) },
+	{ 'Q', fs_vfs_q, ARRAY_SIZE(fs_vfs_q) },
+	{ 'U', fs_vfs_u, ARRAY_SIZE(fs_vfs_u) },
+	{ 'M', fs_vfs_m, ARRAY_SIZE(fs_vfs_m) },
+};
+
+static bool fs_drive_known(char d);
 
 static const struct fs_vfs_map *fs_vfs_map(const char *path)
 {
-	static const struct fs_vfs_map x = { fs_vfs_x, ARRAY_SIZE(fs_vfs_x) };
-	static const struct fs_vfs_map z = { fs_vfs_z, ARRAY_SIZE(fs_vfs_z) };
-	static const struct fs_vfs_map t = { fs_vfs_t, ARRAY_SIZE(fs_vfs_t) };
+	unsigned int i;
 
 	if (path[1] != ':' || path[2] != '\\')
 		return NULL;
-	switch (path[0]) {
-	case 'X':
-		return &x;
-	case 'Z':
-		return &z;
-	case 'T':
-		return &t;
-	}
+	for (i = 0; i < ARRAY_SIZE(fs_vfs_maps); i++)
+		if (fs_vfs_maps[i].drive == path[0])
+			return &fs_vfs_maps[i];
 	return NULL;
+}
+
+static bool fs_drive_known(char d)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(fs_vfs_maps); i++)
+		if (fs_vfs_maps[i].drive == d)
+			return true;
+	return false;
 }
 
 static int fs_vfs_build(const char *path, const char *base, char *out,
@@ -553,7 +713,271 @@ static struct file *fs_vfs_open_flags(const char *path, char *vp, size_t vpsz,
 	return NULL;
 }
 
-static bool fs_vfs_bind(u32 h, const char *path, char *vp, size_t vpsz)
+/* FS_OP_DELETE: the modem resets a record by deleting it and then creating it
+ * again.  Zeroing the file is the safe equivalent -- the following OPEN with
+ * FS_CREATE then writes it from offset 0 and nothing of the old record can
+ * survive as a stale tail -- and unlike unlink() it can never remove a factory
+ * file.  A folder wipe ("Z:\\NVRAM\\NVD_IMEI\\.") just succeeds.
+ */
+static int fs_vfs_trunc(const char *path)
+{
+	struct file *f;
+
+	if (path[0] == '\0' || path[strlen(path) - 1] == '.' ||
+	    path[strlen(path) - 1] == '\\')
+		return 0;	/* folder wipe: individual files are truncated */
+	f = fs_vfs_open_flags(path, NULL, 0, O_WRONLY | O_TRUNC, 0);
+	if (!f)
+		return -ENOENT;
+	fput(f);
+	return 0;
+}
+
+/* fs/internal.h is not a public header; this driver is built into the Image,
+ * so the internal helper can be called directly (as we already do with
+ * filp_open above).  filename_mkdirat() does *not* consume the name. */
+extern int filename_mkdirat(int dfd, struct filename *name, umode_t mode);
+
+/*
+ * 0x1007 CreateDir.  The MD creates S:\mdota and Q:\cacerts\{,crl\,tls\} in
+ * its OTA pass; stock ccci_mdinit does the real mkdir.  Answering status 0
+ * without creating anything leaves the MD's later opens of those directories
+ * failing on a path it believes it just created.
+ */
+static int fs_vfs_mkdir(const char *path, char *vp, size_t vpsz)
+{
+	const struct fs_vfs_map *map = fs_vfs_map(path);
+	unsigned int i;
+	int ret = -ENOENT;
+
+	if (!map)
+		return -EINVAL;
+	for (i = 0; i < map->nbase; i++) {
+		struct filename *name;
+		char vpath[FS_VPATH_MAX];
+
+		if (fs_vfs_build(path, map->base[i], vpath,
+				 sizeof(vpath)) != 0)
+			return -EINVAL;
+		name = getname_kernel(vpath);
+		if (IS_ERR(name))
+			return PTR_ERR(name);
+		scoped_with_init_fs() {
+			ret = filename_mkdirat(AT_FDCWD, name, 0770);
+		}
+		putname(name);
+		if (ret == 0 || ret == -EEXIST) {
+			if (vp && vpsz)
+				strscpy(vp, vpath, vpsz);
+			return 0;
+		}
+	}
+	return ret;
+}
+
+/*
+ * FS_OP_RESTORE (0x1021) -- "restore one file from the bin region".
+ *
+ * Stock ccci_mdinit's handler 0x1c134 calls FS_CCCI_Restore(), which is
+ *     NVM_RestoreFromBinRegion_OneFile(path)      (libnvram.so 0x16830)
+ * and answers its return value: 0 / -18 EXDEV / -19 ENODEV / -49.  libnvram
+ * logs "File is not exist, try to restore from binregion!!!" and the bin
+ * region is the raw NV image pair in the nvdata partition:
+ *
+ *   /mnt/vendor/nvdata/AllMap   144 x 140-byte entries after a 52-byte header
+ *                               [u32 type=7][u32 off][u32 len][char name[128]]
+ *   /mnt/vendor/nvdata/AllFile  the raw image those offsets index into
+ *
+ * The modem calls it for Z:\NVRAM\NVD_IMEI\NV01_000 on every boot before the
+ * NV scan, i.e. exactly the "slave_raw restore one" step in its trace.  We
+ * used to answer 0 without moving a byte, so the record the modem believed it
+ * had restored was still the old one and it came back for it on the next boot
+ * -- for ever, ~28 s apart.
+ */
+#define FS_BINREG_ALLMAP	"/mnt/vendor/nvdata/AllMap"
+#define FS_BINREG_ALLFILE	"/mnt/vendor/nvdata/AllFile"
+#define FS_BINREG_MAP_MAX	(64 * 1024)
+#define FS_BINREG_MAP_FIRST	52
+#define FS_BINREG_ENT_SIZE	140
+#define FS_BINREG_NAME_OFF	12
+#define FS_BINREG_NAME_MAX	128
+#define FS_BINREG_MAX_LEN	(2 * 1024 * 1024)
+
+static struct file *fs_open_abs(const char *path, int flags, umode_t mode)
+{
+	struct file *f;
+
+	scoped_with_init_fs()
+		f = filp_open(path, flags | O_LARGEFILE, mode);
+	return IS_ERR(f) ? NULL : f;
+}
+
+/* spec path ("Z:\NVRAM\NVD_IMEI\NV01_000") -> relative "NVRAM/NVD_IMEI/NV01_000" */
+static int fs_spec_rel(const char *path, char *out, size_t outsz)
+{
+	const char *p = path + 3;
+	size_t o = 0;
+
+	if (path[1] != ':' || path[2] != '\\' || !*p)
+		return -1;
+	for (; *p; p++) {
+		if (o + 1 >= outsz)
+			return -1;
+		out[o++] = *p == '\\' ? '/' : *p;
+	}
+	out[o] = '\0';
+	return 0;
+}
+
+static int fs_binregion_restore(const char *spec_path)
+{
+	static u8 *map;
+	static u32 map_len;
+	char rel[FS_PATH_MAX], suffix[FS_PATH_MAX + 16];
+	char ap[FS_VPATH_MAX];
+	struct file *mf, *af, *tf;
+	loff_t mpos = 0, rpos = 0, wpos = 0;
+	u32 off = 0, len = 0, i;
+	ssize_t r;
+	int ret = -19;
+
+	if (fs_spec_rel(spec_path, rel, sizeof(rel)) != 0)
+		return -19;
+	scnprintf(suffix, sizeof(suffix), "/nvdata/md/%s", rel);
+
+	if (!map) {
+		mf = fs_open_abs(FS_BINREG_ALLMAP, O_RDONLY, 0);
+		if (!mf)
+			return -19;
+		map = kvmalloc(FS_BINREG_MAP_MAX, GFP_KERNEL);
+		if (!map) {
+			fput(mf);
+			return -19;
+		}
+		r = kernel_read(mf, map, FS_BINREG_MAP_MAX, &mpos);
+		fput(mf);
+		if (r < FS_BINREG_MAP_FIRST)
+			return -19;
+		map_len = (u32)r;
+	}
+
+	for (i = FS_BINREG_MAP_FIRST; i + FS_BINREG_ENT_SIZE <= map_len;
+	     i += FS_BINREG_ENT_SIZE) {
+		const u8 *e = map + i;
+		const char *name = (const char *)e + FS_BINREG_NAME_OFF;
+		size_t nl = strnlen(name, FS_BINREG_NAME_MAX);
+		size_t sl = strlen(suffix);
+
+		if (nl <= sl || nl >= FS_BINREG_NAME_MAX)
+			continue;
+		if (strcmp(name + nl - sl, suffix))
+			continue;
+		off = *(const u32 *)(e + 4);
+		len = *(const u32 *)(e + 8);
+		break;
+	}
+	if (!len || len > FS_BINREG_MAX_LEN)
+		return -19;
+
+	af = fs_open_abs(FS_BINREG_ALLFILE, O_RDONLY, 0);
+	if (!af)
+		return -19;
+	tf = fs_vfs_open_flags(spec_path, ap, sizeof(ap),
+			       O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE,
+			       0660);
+	if (!tf) {
+		fput(af);
+		return -19;
+	}
+	rpos = off;
+	{
+		u32 done = 0;
+
+		while (done < len) {
+			u32 chunk = min_t(u32, len - done, FS_READ_MAX_DATA);
+			ssize_t rd = kernel_read(af, fs_vfs_buf, chunk, &rpos);
+			ssize_t wr;
+
+			if (rd <= 0) {
+				ret = -18;
+				break;
+			}
+			wr = kernel_write(tf, fs_vfs_buf, rd, &wpos);
+			if (wr != rd) {
+				ret = -18;
+				break;
+			}
+			done += (u32)rd;
+		}
+		if (done == len)
+			ret = 0;
+	}
+	vfs_fsync(tf, 0);
+	fput(tf);
+	fput(af);
+	CCCI_NORMAL_LOG(0, CHAR,
+		"FS restore %s -> %s off=%u len=%u ret=%d\n",
+		spec_path, ap, off, len, ret);
+	return ret;
+}
+
+/* FS_OP_MOVE mirrors an LID from X: (protect1) onto Y: (protect2) with a
+ * copy; with no mirror leg the A/B pair drifts apart and the modem's
+ * nvram_integrity_check asserts. */
+static int fs_vfs_copy(const char *src, const char *dst)
+{
+	struct file *in, *out;
+	loff_t ipos = 0, opos = 0;
+	int ret = 0;
+
+	if (!fs_path_ok(src) || !fs_path_ok(dst))
+		return -EINVAL;
+	in = fs_vfs_open(src, NULL, 0);
+	if (!in)
+		return -ENOENT;
+	out = fs_vfs_open_flags(dst, NULL, 0,
+				O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE,
+				0660);
+	if (!out) {
+		fput(in);
+		return -EIO;
+	}
+	for (;;) {
+		ssize_t r, w;
+
+		r = kernel_read(in, fs_vfs_buf, FS_READ_MAX_DATA, &ipos);
+		if (r < 0) {
+			ret = (int)r;
+			break;
+		}
+		if (!r)
+			break;
+		w = kernel_write(out, fs_vfs_buf, r, &opos);
+		if (w < 0) {
+			ret = (int)w;
+			break;
+		}
+		if (w != r) {
+			ret = -EIO;
+			break;
+		}
+	}
+	if (!ret)
+		vfs_fsync(out, 0);
+	fput(out);
+	fput(in);
+	return ret;
+}
+
+/*
+ * @create: the modem opened the path with FS_CREATE/FS_CREATE_ALWAYS, which
+ * stock ccci_mdinit satisfies by creating the file (O_RDWR|O_CREAT, no
+ * truncate).  X:\nv_config is exactly this case: it does not exist on either
+ * protect partition, the modem opens it after init_index 11 and the whole NV
+ * init aborts when the answer is -9 instead of a handle.
+ */
+static bool fs_vfs_bind(u32 h, const char *path, char *vp, size_t vpsz,
+			bool create)
 {
 	struct file *f;
 
@@ -561,7 +985,11 @@ static bool fs_vfs_bind(u32 h, const char *path, char *vp, size_t vpsz)
 		return false;
 	if (fs_handle_file[h])
 		return true;
-	f = fs_vfs_open(path, vp, vpsz);
+	if (create)
+		f = fs_vfs_open_flags(path, vp, vpsz,
+				      O_RDWR | O_CREAT | O_LARGEFILE, 0660);
+	else
+		f = fs_vfs_open(path, vp, vpsz);
 	if (!f)
 		return false;
 	fs_handle_file[h] = f;
@@ -599,6 +1027,75 @@ static void fs_vfs_note(const char *path, const char *vp, u32 len)
  * follow the same reference; the modem only ever uses the name.
  */
 #define FS_ERR_FIND_MORE	((u32)-6)
+
+/*
+ * Request-op census.
+ *
+ * Stock AP dispatches 0x1001..0x1026 (38 ops); this responder implements a
+ * subset and answers everything else with a bare "status 0", i.e. it silently
+ * claims success for ops it does not understand.  The MD's own trace tells us
+ * it issues ops we never see in the log (that log is gated behind
+ * CCCI_LEGACY_DBG_LOG), so count every request and remember the first path
+ * seen for each op.  Reading /sys/module/ccci_port/parameters/ops dumps the
+ * whole census, which turns one boot into a definitive list of
+ * "which ops does the MD use" and "which of those are we faking".
+ */
+#define FS_OP_CENSUS_FIRST	0x1001
+#define FS_OP_CENSUS_N		0x40	/* 0x1001 .. 0x1040 */
+static u32 fs_op_cnt[FS_OP_CENSUS_N];
+static u32 fs_op_other;
+static char fs_op_first[FS_OP_CENSUS_N][48];
+
+static void fs_op_census(u32 op, const char *path)
+{
+	u32 i;
+
+	if (op < FS_OP_CENSUS_FIRST || op - FS_OP_CENSUS_FIRST >= FS_OP_CENSUS_N) {
+		fs_op_other++;
+		return;
+	}
+	i = op - FS_OP_CENSUS_FIRST;
+	if (!fs_op_cnt[i] && path && path[0])
+		strscpy(fs_op_first[i], path, sizeof(fs_op_first[i]));
+	fs_op_cnt[i]++;
+}
+
+static int fs_op_ops_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int i;
+
+	for (i = 0; i < FS_OP_CENSUS_N; i++)
+		if (fs_op_cnt[i])
+			CCCI_NORMAL_LOG(0, CHAR,
+				"FS census op=0x%04x cnt=%u first=%s\n",
+				FS_OP_CENSUS_FIRST + i, fs_op_cnt[i],
+				fs_op_first[i]);
+	CCCI_NORMAL_LOG(0, CHAR, "FS census outside 0x1001..0x1040 cnt=%u\n",
+		fs_op_other);
+	return 0;
+}
+
+static int fs_op_ops_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int i;
+	int n = 0;
+
+	for (i = 0; i < FS_OP_CENSUS_N && n < PAGE_SIZE - 96; i++)
+		if (fs_op_cnt[i])
+			n += scnprintf(buf + n, PAGE_SIZE - n, "0x%04x %u %s\n",
+				FS_OP_CENSUS_FIRST + i, fs_op_cnt[i],
+				fs_op_first[i]);
+	if (n < PAGE_SIZE - 32)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "other %u\n",
+			fs_op_other);
+	return n;
+}
+
+static const struct kernel_param_ops fs_op_ops_param = {
+	.set = fs_op_ops_set,
+	.get = fs_op_ops_get,
+};
+module_param_cb(ops, &fs_op_ops_param, NULL, 0644);
 #define FS_FIND_SLOTS		4
 #define FS_FIND_MAX_NAMES	64
 #define FS_FIND_NAME_MAX	48
@@ -954,34 +1451,185 @@ static u32 fs_nout(u32 op)
  * ENOENT mapping does, and X:\DEV_INFO is served from its real 16 bytes so
  * SST_Verify_HRID sees the HRID the device actually carries.
  */
+/*
+ * The modem talks to the FS channel as a byte *stream*: one logical request
+ * ([op][n_entry][len_i][data_i]...) is split over several 3460-byte CCIF
+ * messages as soon as it carries more than ~3.3 KB of payload, which every
+ * large NV record write does (MC04_012 is 38976 B, sent as 16384 + 16384 +
+ * 6016 B chunks).  A continuation message repeats the 16-byte ccci header and
+ * a 4-byte op and then continues the stream -- stock ccci_mdinit's
+ * join_fs_fragment() splices it as
+ *     pending[:8] + data[8:12] + pending[12:] + data[20:]
+ * which is exactly "keep the new packet's seq_num, continue after its op".
+ *
+ * Without the splice only the first 3340 bytes of each chunk were ever seen,
+ * every chunk was answered "written" through the no-reassembly path, the
+ * modem's own record never reached the partition and the next read raised
+ *     R fail as chksum error[rec_idx:1][sec_count:0]
+ *     NV_ASSERT [ID:0xE943][result:0x228D]
+ * so the MD restarted every ~28 s and never became READY.
+ */
+static int port_fs_dispatch(struct port_t *port,
+			    const struct ccci_header *reqp,
+			    const u8 *grp, u32 glen);
+
+#define FS_RX_MAX	(48 * 1024)
+#define FS_RX_TIMEOUT	(3 * HZ)
+
+static u8 *fs_rx_buf;
+static u32 fs_rx_len;
+static u32 fs_rx_op;
+static unsigned long fs_rx_jiffies;
+
+/*
+ * Length of the request starting at buf, 0 when more bytes are needed,
+ * (u32)-1 when the header is malformed.
+ */
+static u32 fs_rx_frame_len(const u8 *buf, u32 len)
+{
+	u32 nb, off, i;
+
+	if (len < 8)
+		return 0;
+	nb = *(const u32 *)(buf + 4);
+	if (nb > CCCI_FS_MAX_REQ_TLV)
+		return (u32)-1;
+	off = 8;
+	for (i = 0; i < nb; i++) {
+		u32 l;
+
+		if (off + 4 > len)
+			return 0;
+		l = *(const u32 *)(buf + off);
+		off += 4;
+		if (l > FS_RX_MAX || off + ALIGN(l, 4) < off)
+			return (u32)-1;
+		if (off + ALIGN(l, 4) > len)
+			return 0;
+		off += ALIGN(l, 4);
+	}
+	return off;
+}
+
+static void fs_rx_reset(const char *why, u32 op, u32 len)
+{
+	static u32 fs_rx_drop;
+
+	if (fs_rx_len && fs_rx_drop++ < 8)
+		CCCI_NORMAL_LOG(0, CHAR,
+			"FS rx drop partial %s op=0x%x held=%u got=%u\n",
+			why, op, fs_rx_len, len);
+	fs_rx_len = 0;
+}
+
+/*
+ * Splice the incoming CCIF message onto the pending request, then answer every
+ * request the buffer holds in full.  Safe to call with several frames per
+ * message, which is what the small ops (OPEN/GET_SIZE/CLOSE) do.
+ */
 static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 {
 	unsigned int hdr_len = sizeof(struct ccci_header);
-	struct ccci_header req, *rsp;
-	struct sk_buff *reply;
-	struct fs_tlv tlvs[CCCI_FS_MAX_RSP_TLV];
-	const u8 *rdata[CCCI_FS_MAX_REQ_TLV];
-	u32 rlen[CCCI_FS_MAX_REQ_TLV];
-	u32 words[8];
+	struct ccci_header req;
 	const u8 *grp;
-	unsigned char *payload;
-	char path[FS_PATH_MAX];
-	char vp[FS_VPATH_MAX];
-	u32 glen, op, n = 0, total, off;
-	u32 nreq, i;
-	int ret;
+	u32 glen, op, total;
+	int ret = 0;
 
-	if (skb->len < hdr_len + 8)
+	if (skb->len < hdr_len + 4)
 		return -CCCI_ERR_DROP_PACKET;
 
 	WRITE_ONCE(ccci_fs_rx_jiffies, jiffies);
 	memcpy(&req, skb->data, hdr_len);
 	grp = skb->data + hdr_len;
 	glen = skb->len - hdr_len;
-	op = *(u32 *)grp;
+	op = *(const u32 *)grp;
+
+	if (!fs_rx_buf) {
+		fs_rx_buf = kvmalloc(FS_RX_MAX, GFP_KERNEL);
+		if (!fs_rx_buf)
+			return -ENOMEM;
+	}
+
+	/* a request that has been half-received for seconds is not coming */
+	if (fs_rx_len && time_after(jiffies, fs_rx_jiffies + FS_RX_TIMEOUT))
+		fs_rx_reset("timeout", fs_rx_op, glen);
+
+	if (!fs_rx_len) {
+		if (glen > FS_RX_MAX)
+			return -CCCI_ERR_DROP_PACKET;
+		memcpy(fs_rx_buf, grp, glen);
+		fs_rx_len = glen;
+		fs_rx_op = op;
+	} else if (op == fs_rx_op && glen > 4 &&
+		   fs_rx_frame_len(fs_rx_buf, fs_rx_len) == 0) {
+		/* continuation of the request already in the buffer */
+		if (fs_rx_len + glen - 4 > FS_RX_MAX) {
+			fs_rx_reset("overflow", op, glen);
+			return 0;
+		}
+		memcpy(fs_rx_buf + fs_rx_len, grp + 4, glen - 4);
+		fs_rx_len += glen - 4;
+	} else {
+		/* out of step with the MD: throw the partial request away */
+		fs_rx_reset("resync", fs_rx_op, glen);
+		if (glen > FS_RX_MAX)
+			return -CCCI_ERR_DROP_PACKET;
+		memcpy(fs_rx_buf, grp, glen);
+		fs_rx_len = glen;
+		fs_rx_op = op;
+	}
+	fs_rx_jiffies = jiffies;
+
+	while (fs_rx_len >= 8) {
+		u32 z;
+
+		/* trailing zero padding is not a request */
+		for (z = 0; z < fs_rx_len && !fs_rx_buf[z]; z++)
+			;
+		if (z == fs_rx_len) {
+			fs_rx_len = 0;
+			break;
+		}
+		total = fs_rx_frame_len(fs_rx_buf, fs_rx_len);
+		if (total == 0)
+			break;			/* wait for the rest */
+		if (total == (u32)-1) {
+			fs_rx_reset("malformed", fs_rx_op, fs_rx_len);
+			break;
+		}
+		ret = port_fs_dispatch(port, &req, fs_rx_buf, total);
+		if (fs_rx_len > total)
+			memmove(fs_rx_buf, fs_rx_buf + total, fs_rx_len - total);
+		fs_rx_len -= min(fs_rx_len, total);
+		if (ret)
+			break;
+	}
+	return ret;
+}
+
+static int port_fs_dispatch(struct port_t *port, const struct ccci_header *reqp,
+			    const u8 *grp, u32 glen)
+{
+	unsigned int hdr_len = sizeof(struct ccci_header);
+	struct ccci_header req = *reqp, *rsp;
+	struct sk_buff *reply;
+	struct fs_tlv tlvs[CCCI_FS_MAX_RSP_TLV];
+	const u8 *rdata[CCCI_FS_MAX_REQ_TLV];
+	u32 rlen[CCCI_FS_MAX_REQ_TLV];
+	u32 words[8];
+	unsigned char *payload;
+	char path[FS_PATH_MAX];
+	char vp[FS_VPATH_MAX];
+	u32 op, n = 0, total, off;
+	u32 nreq, i;
+	int ret;
+
+	op = *(const u32 *)grp;
 	fs_parse_req(grp, glen, rdata, rlen, &nreq);
 
 	fs_path_ascii(rdata[0], rlen[0], path, sizeof(path));
+	fs_path_clean(path);
+	fs_op_census(op, path);
 
 	if (nreq > CCCI_FS_MAX_REQ_TLV ||
 	    (op == CCCI_FS_OP_CMPT_WRITE && !fs_path_ok(path))) {
@@ -1002,15 +1650,23 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 
 	switch (op) {
 	case CCCI_FS_OP_OPEN: {
+		u32 omode = fs_field(rdata[1], rlen[1], 0);
+		bool create = (omode & 0x30000) != 0;
 		u32 h;
 
-		if (fs_is_absent(path)) {
+		if ((fs_open_log > 0 && fs_open_log-- > 0) ||
+		    strstr(path, "config") ||
+		    strstr(path, "DEV_INFO"))
+			CCCI_NORMAL_LOG(0, CHAR,
+				"FS open %s mode=0x%x create=%u nreq=%u\n",
+				path, omode, create, nreq);
+		if (fs_is_absent(path) && !create) {
 			fs_tlv_u32(&tlvs[0], &words[0], FS_ERR_NOT_FOUND);
 			n = 1;
 			break;
 		}
 		h = fs_handle_alloc(path);
-		if (!fs_vfs_bind(h, path, vp, sizeof(vp))) {
+		if (!fs_vfs_bind(h, path, vp, sizeof(vp), create)) {
 			/* Stock ccci_fsd answers -ENOENT when the path is missing;
 		 * handing back a handle for a file that is not there makes the
 		 * MD believe the factory log / NV record exists, pick a
@@ -1045,7 +1701,7 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 
 		if (hd && hd <= FS_HANDLE_MAX && !fs_handle_file[hd] &&
 		    fs_handle_path[hd][0])
-			fs_vfs_bind(hd, fs_handle_path[hd], vp, sizeof(vp));
+			fs_vfs_bind(hd, fs_handle_path[hd], vp, sizeof(vp), false);
 		if (hd && hd <= FS_HANDLE_MAX && fs_handle_file[hd]) {
 			len = (u32)i_size_read(file_inode(fs_handle_file[hd]));
 			len = max_t(u32, len, fs_handle_size[hd]);
@@ -1072,10 +1728,11 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 		umode_t cmode = (mode & 0777) ? (umode_t)(mode & 0777) : 0660;
 		u32 written = 0, mask = 0, i;
 		int status = 0;
+		loff_t wr_start = -1, wr_end = -1;
 		char vp[FS_VPATH_MAX];
 
 		vp[0] = '\0';
-		if (!ccci_fs_write) {
+		if (!ccci_fs_write && !fs_wr_log_path(path)) {
 			/* legacy behaviour: only account the bytes */
 			if ((flags & 1) || (handle & 0x80000000))
 				handle = fs_handle_alloc(path);
@@ -1199,6 +1856,8 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 			loff_t pos = fs_wpos[handle];
 			u32 want = 0;
 
+			wr_start = pos;
+
 			for (i = 2; i < nreq; i++) {
 				u32 l = rlen[i];
 				ssize_t ret;
@@ -1209,6 +1868,10 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 					l = wlen - want;
 				if (!l)
 					break;
+				loff_t back = pos;
+				ssize_t rd;
+				u32 cmp;
+
 				ret = kernel_write(wf, rdata[i], l, &pos);
 				if (ret < 0) {
 					status = (int)ret;
@@ -1218,8 +1881,27 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 				written += (u32)ret;
 				if ((u32)ret != l)
 					break;
+				/* read the chunk straight back: a write that does
+				 * not land verbatim is exactly what makes the MD
+				 * raise "R fail as chksum error" and assert right
+				 * after it repairs a record */
+				rd = kernel_read(wf, fs_vfs_buf,
+						 min_t(u32, (u32)ret,
+						       (u32)FS_READ_MAX_DATA),
+						 &back);
+				cmp = 0;
+				if (rd > 0)
+					cmp = (u32)memcmp(fs_vfs_buf, rdata[i],
+							  (u32)rd);
+				if (rd != (ssize_t)ret || cmp)
+					CCCI_ERROR_LOG(0, CHAR,
+						"FS wr MISMATCH %s off=%lld "
+						"len=%u w=%d r=%zd cmp=%u\n",
+						path, (long long)(pos - ret),
+						(u32)ret, (int)ret, rd, cmp);
 			}
 			fs_wpos[handle] = pos;
+			wr_end = pos;
 			if (!status) {
 				fs_handle_size[handle] =
 					max_t(u32, fs_handle_size[handle],
@@ -1236,6 +1918,13 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 		}
 
 wr_reply:
+		if ((mask & 0x20) && !fs_wr_log_path(path))
+			CCCI_NORMAL_LOG(0, CHAR,
+				"FS wr rec %s off=%lld..%lld len=%u wrote=%u "
+				"hd=%u sz=%u flags=0x%x st=%d\n",
+				path, wr_start, wr_end, wlen, written, handle,
+				handle <= FS_HANDLE_MAX ? fs_handle_size[handle] : 0,
+				flags, status);
 		if (status) {
 			static u32 fs_wr_err;
 
@@ -1306,7 +1995,7 @@ wr_reply:
 		    !fs_handle_file[handle] ||
 		    strcmp(fs_handle_path[handle], path)) {
 			handle = fs_handle_alloc(path);
-			fs_vfs_bind(handle, path, vp, sizeof(vp));
+			fs_vfs_bind(handle, path, vp, sizeof(vp), false);
 		}
 		vf = fs_handle_file[handle];
 		if (vf) {
@@ -1419,6 +2108,92 @@ wr_reply:
 		fs_tlv_u32(&tlvs[0], &words[0], 0);
 		n = 1;
 		break;
+	case CCCI_FS_OP_RESTORE: {
+		int rret = -19;
+
+		if (path[0])
+			rret = fs_binregion_restore(path);
+		fs_tlv_u32(&tlvs[0], &words[0], rret ? (u32)rret : 0);
+		n = 1;
+		break;
+	}
+	case CCCI_FS_OP_MOVE: {
+		char dst[FS_PATH_MAX];
+		int mret;
+
+		dst[0] = '\0';
+		if (nreq >= 2)
+			fs_path_ascii(rdata[1], rlen[1], dst, sizeof(dst));
+		mret = fs_vfs_copy(path, dst);
+		CCCI_NORMAL_LOG(0, CHAR, "FS move %s -> %s ret=%d\n",
+				path, dst, mret);
+		fs_tlv_u32(&tlvs[0], &words[0], mret ? (u32)mret : 0);
+		n = 1;
+		break;
+	}
+	case CCCI_FS_OP_DELETE: {
+		size_t pl = strlen(path);
+		bool rmdir_p = pl > 1 && (path[pl - 1] == '.' ||
+					  path[pl - 1] == '\\');
+		unsigned int k;
+		int dret;
+
+		dret = fs_vfs_trunc(path);
+		CCCI_NORMAL_LOG(0, CHAR, "FS del %s dir=%u ret=%d\n",
+				path, rmdir_p, dret);
+		/* the record is gone: drop the cached handle so the next
+		 * OPEN/CREATE starts from an empty file */
+		for (k = 1; k <= FS_HANDLE_MAX; k++)
+			if (fs_handle_used[k] &&
+			    !strcmp(fs_handle_path[k], path))
+				fs_handle_release(k);
+		fs_tlv_u32(&tlvs[0], &words[0], 0);
+		n = 1;
+		break;
+	}
+	case CCCI_FS_OP_GET_ATTR: {
+		/*
+		 * 0x1010 GetAttributes: nout=1, out[0] = {4} status
+		 * (CCCI_FS_RE_HANDOFF §7.31.4).  The size is a separate op
+		 * (0x1009 GetFileSize); all this one asks is "does it exist".
+		 * Answering 0 for a path that is not there is a lie the MD acts
+		 * on -- it takes the "file present" branch instead of the
+		 * absent one, which is what stock does: ccci_mdinit logs
+		 * "GetAttributes: [error]file path not find" and returns an
+		 * error.  The census showed 117..390 of these per boot, all
+		 * answered 0.
+		 */
+		if (ccci_fs_attr_check) {
+			struct file *af = fs_vfs_open(path, NULL, 0);
+
+			if (af) {
+				fput(af);
+				fs_tlv_u32(&tlvs[0], &words[0], 0);
+			} else {
+				fs_tlv_u32(&tlvs[0], &words[0],
+					   FS_ERR_NOT_FOUND);
+			}
+		} else {
+			fs_tlv_u32(&tlvs[0], &words[0], 0);
+		}
+		n = 1;
+		break;
+	}
+	case CCCI_FS_OP_CREATE_DIR: {
+		char dpath[FS_VPATH_MAX];
+		int mret;
+
+		dpath[0] = '\0';
+		mret = ccci_fs_create_dir ?
+			fs_vfs_mkdir(path, dpath, sizeof(dpath)) : 0;
+		if (ccci_fs_create_dir)
+			CCCI_NORMAL_LOG(0, CHAR,
+				"FS mkdir %s ret=%d vp=%s\n",
+				path, mret, dpath);
+		fs_tlv_u32(&tlvs[0], &words[0], mret ? (u32)mret : 0);
+		n = 1;
+		break;
+	}
 	case CCCI_FS_OP_GET_INFO:
 		fs_tlv_u32(&tlvs[0], &words[0], FS_ERR_NOT_FOUND);
 		tlvs[1].len = 24;
@@ -1431,9 +2206,15 @@ wr_reply:
 		dst[0] = '\0';
 		if (nreq >= 2 && rlen[1])
 			fs_path_ascii(rdata[1], rlen[1], dst, sizeof(dst));
-		CCCI_LEGACY_DBG_LOG(0, CHAR,
-				"FS unimpl op=0x%x n=%u path=%s path2=%s\n",
-				op, nreq, path, dst);
+		/*
+		 * Do NOT log this per call: the console is 115200 baud and
+		 * one line costs ~11 ms, which is most of a FS round trip.
+		 * 0x1010 GetAttributes alone is issued >100 times per boot,
+		 * and flushing that many lines during NV init makes the MD
+		 * time out and assert.  Count instead; the census is read on
+		 * demand from /sys/module/ccci_port/parameters/ops.
+		 */
+		fs_op_census(op, dst);
 		fs_tlv_u32(&tlvs[0], &words[0], 0);
 		n = fs_nout(op);
 		for (i = 1; i < n; i++) {
