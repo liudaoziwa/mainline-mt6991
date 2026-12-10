@@ -22,6 +22,8 @@
 *.dtbo
 *.dtb.S
 *.dtbo.S
+# prebuilt flattened device-tree blob accidentally committed by the build-infra commit
+/fdt
 *.dwo
 *.dylib
 *.elf
