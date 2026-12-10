@@ -311,6 +311,56 @@ devtmpfs 上建 `/dev/disk/by-partlabel/nvram -> /dev/sdX`；`switch_root` 的
 证据与 DATA_ACT 矩阵：`mainline/doc/MM_DATA_PLANE_ANALYSIS_20261207.md`
 §10.9–§10.12。
 
+## CCCI FS 盘符表补齐 + nvcfg 挂载 + 大记录写穿定案（2026-12-10/11）
+
+**盘符表**（反汇编 stock `ccci_mdinit` 得到，二进制里就是 `.data 0x38200` 那 12 条）：
+`Z`=nvdata/md、`X`=protect_f/md、`Y`=protect_s/md、`W`=/vendor/firmware、
+`V`=nvdata/md_cmn、`U`=/data/vendor/mdlpm、`T`=/vendor/etc/mdota、
+**`S`=`/mnt/vendor/nvcfg`**、`R`=/vendor/etc/md、`Q`=/data/vendor_de/md、
+`O`=/mnt/vendor/md_sec、`M`=/data/vendor/olog。本树原来只有 X/Y/Z/T。
+
+**`nvcfg` 不是 OTA 载荷，是模组自己的 NV 条目仓**：`nvcfg/mdota/nv/<十进制LID>_<idx>`
+每次开机都被模组重写（2026-12-10 22:56 抓到 `149_0` 22408 B、`159_0` 6408 B）。
+我们既不挂它、也没有 `S:` 映射，所以模组每次都在这个路径上吃 `-9`
+（op 普查里 `S:\mdota\nv\{149,156}_0` 每启动 102 次）。
+
+**顺带修的两个"假成功"**：`0x1010 GetAttributes` 改为诚实存在性判断
+（存在→0，不存在→`-ENOENT`，与 stock 的 `GetAttributes: [error]file path not find` 一致；
+普查里每启动 390 次全回 0）；`0x1007 CreateDir` 真 `mkdir`（stock 就是真建）。两者各带
+模块参数可现场 A/B：`/sys/module/ccci_port/parameters/{attr_check,create_dir}`。
+
+**`fs_path_ok()` 只认 X/Y/Z 的后果**：真实的 `T:`/`S:` `CMPT_WRITE` 会被
+`port_fs_dispatch()` 当成"分片续包"**静默丢弃且不回应答**，模组的 FS 往返只能超时。
+已改为接受全部已映射盘符。
+
+**写穿默认恢复为 1**（`fs_write=1`）：只记账不落盘时，模组的"整条重写修复"会被回成功
+但不生效。
+
+**因果定案（三轮对照，见 `kbase-work/MODEM-NOT-READY-20261209.md` §20–§21）**：
+把一条 38976 B 的 NV 记录截成 3340 B（复现 `#157` 的签名）后——
+
+| 内核 | 状态 | 结果 |
+|---|---|---|
+| 本树 `#17` | 毒化 1 条 | 模组读短→整条重写→读回通过，**READY** |
+| 旧 `#2/178` | 健康 | READY（健康态不需要新语义） |
+| 旧 `#2/178` | 同一条毒化 | **永久 EXCEPTION**：重写只落 ~3340 B 却回成功 → `NV_ASSERT 0x228D` 每 16 s 一轮 |
+
+⇒ 历史"怎么恢复都只能好一阵"的真机制就是**大记录重写没落全**；老树（`#157/#178/#2`）
+都缺跨包重组+落盘，本树有。
+
+**CMA 320M**：`cma=512M` 无基址预留失败（ZONE_DMA 只有 ~333 MiB，`CmaTotal: 0` →
+`mediatek-drm: fbdev: Failed to setup emulation`）；`cma=512M@0x200000000` 显示正常但
+**打死基带**（CCCI/DPMAIF DMA 32 位）；`cma=320M` 两者都要（`CmaTotal: 327680 kB`）。
+
+**实测（内核 `#17`，镜像 `boot-kbase-20261210-drives-cma320.img`，sha256 `50d7ca9b…`）**：
+`md state=2`、`early exception=0`、`slave_raw=0`、`mmcli registered/home/中国移动`
+（5GS，MM 需在启动后 `systemctl restart ModemManager` 才刷新注册面）；
+`CmaFree` 启动后 ~170 MB；vkmark 800×600 三轮 `25099/24177/24969`（中位 24969，
+`#178` 是 23935）；桌面/wayland 正常。
+
+**恢复用**：`kbase-partrestore.sh`（nvdata/nvram/protect1/protect2/nvcfg/md_sec 整盘），
+证据抓取 `kbase-grab-md-trace.sh`（模组自己的 `Z:\nv_boot_trace` 在 `nvdata/md/` 里）。
+
 ## 基带数据面暂停 + md* 只读探针已作废（2026-12-08）
 
 数据上网（`DATA_ACT`/ccmni）方向按用户要求暂停，分析结论与恢复步骤见
