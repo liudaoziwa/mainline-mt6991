@@ -323,6 +323,8 @@ static void output_done(struct vdec_stream *s, u32 size, const struct vdec_metad
 	if (!size) {
 		b->flags |= V4L2_BUF_FLAG_LAST;
 		v4l2_m2m_mark_stopped(m);
+	} else {
+		vb2_vmalloc_sync_for_device(&b->vb2_buf, 0);
 	}
 	v4l2_m2m_buf_done(b, VB2_BUF_STATE_DONE);
 }

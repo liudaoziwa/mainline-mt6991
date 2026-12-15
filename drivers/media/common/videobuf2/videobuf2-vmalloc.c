@@ -10,9 +10,11 @@
  * the Free Software Foundation.
  */
 
+#include <linux/highmem.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -30,6 +32,10 @@ struct vb2_vmalloc_buf {
 	refcount_t			refcount;
 	struct vb2_vmarea_handler	handler;
 	struct dma_buf			*dbuf;
+#ifdef CONFIG_HAS_DMA
+	struct mutex			map_lock;
+	struct list_head		mappings;
+#endif
 };
 
 static void vb2_vmalloc_put(void *buf_priv);
@@ -55,6 +61,10 @@ static void *vb2_vmalloc_alloc(struct vb2_buffer *vb, struct device *dev,
 	buf->handler.refcount = &buf->refcount;
 	buf->handler.put = vb2_vmalloc_put;
 	buf->handler.arg = buf;
+#ifdef CONFIG_HAS_DMA
+	mutex_init(&buf->map_lock);
+	INIT_LIST_HEAD(&buf->mappings);
+#endif
 
 	refcount_set(&buf->refcount, 1);
 	return buf;
@@ -207,7 +217,31 @@ static int vb2_vmalloc_mmap(void *buf_priv, struct vm_area_struct *vma)
 struct vb2_vmalloc_attachment {
 	struct sg_table sgt;
 	enum dma_data_direction dma_dir;
+	struct device *dev;
+	struct list_head node;
 };
+
+/* A CPU producer can update a plane many times while a non-coherent
+ * importer retains its DMA mapping. Publish each new frame to all such
+ * mappings, including those created through separate EXPBUF calls.
+ */
+void vb2_vmalloc_sync_for_device(struct vb2_buffer *vb, unsigned int plane)
+{
+	struct vb2_vmalloc_attachment *attach;
+	struct vb2_vmalloc_buf *buf;
+
+	if (WARN_ON_ONCE(vb->vb2_queue->mem_ops != &vb2_vmalloc_memops ||
+			 vb->memory != VB2_MEMORY_MMAP || plane >= vb->num_planes))
+		return;
+	buf = vb->planes[plane].mem_priv;
+	guard(mutex)(&buf->map_lock);
+	if (list_empty(&buf->mappings))
+		return;
+	flush_kernel_vmap_range(buf->vaddr, buf->size);
+	list_for_each_entry(attach, &buf->mappings, node)
+		dma_sync_sgtable_for_device(attach->dev, &attach->sgt, attach->dma_dir);
+}
+EXPORT_SYMBOL_GPL(vb2_vmalloc_sync_for_device);
 
 static int vb2_vmalloc_dmabuf_ops_attach(struct dma_buf *dbuf,
 	struct dma_buf_attachment *dbuf_attach)
@@ -244,6 +278,7 @@ static int vb2_vmalloc_dmabuf_ops_attach(struct dma_buf *dbuf,
 	}
 
 	attach->dma_dir = DMA_NONE;
+	attach->dev = dbuf_attach->dev;
 	dbuf_attach->priv = attach;
 	return 0;
 }
@@ -252,6 +287,7 @@ static void vb2_vmalloc_dmabuf_ops_detach(struct dma_buf *dbuf,
 	struct dma_buf_attachment *db_attach)
 {
 	struct vb2_vmalloc_attachment *attach = db_attach->priv;
+	struct vb2_vmalloc_buf *buf = dbuf->priv;
 	struct sg_table *sgt;
 
 	if (!attach)
@@ -260,8 +296,11 @@ static void vb2_vmalloc_dmabuf_ops_detach(struct dma_buf *dbuf,
 	sgt = &attach->sgt;
 
 	/* release the scatterlist cache */
-	if (attach->dma_dir != DMA_NONE)
+	if (attach->dma_dir != DMA_NONE) {
+		guard(mutex)(&buf->map_lock);
+		list_del(&attach->node);
 		dma_unmap_sgtable(db_attach->dev, sgt, attach->dma_dir, 0);
+	}
 	sg_free_table(sgt);
 	kfree(attach);
 	db_attach->priv = NULL;
@@ -271,8 +310,10 @@ static struct sg_table *vb2_vmalloc_dmabuf_ops_map(
 	struct dma_buf_attachment *db_attach, enum dma_data_direction dma_dir)
 {
 	struct vb2_vmalloc_attachment *attach = db_attach->priv;
+	struct vb2_vmalloc_buf *buf = db_attach->dmabuf->priv;
 	struct sg_table *sgt;
 
+	guard(mutex)(&buf->map_lock);
 	sgt = &attach->sgt;
 	/* return previously mapped sg table */
 	if (attach->dma_dir == dma_dir)
@@ -280,6 +321,7 @@ static struct sg_table *vb2_vmalloc_dmabuf_ops_map(
 
 	/* release any previous cache */
 	if (attach->dma_dir != DMA_NONE) {
+		list_del(&attach->node);
 		dma_unmap_sgtable(db_attach->dev, sgt, attach->dma_dir, 0);
 		attach->dma_dir = DMA_NONE;
 	}
@@ -291,6 +333,7 @@ static struct sg_table *vb2_vmalloc_dmabuf_ops_map(
 	}
 
 	attach->dma_dir = dma_dir;
+	list_add(&attach->node, &buf->mappings);
 
 	return sgt;
 }

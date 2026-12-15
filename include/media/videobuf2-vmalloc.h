@@ -17,4 +17,9 @@
 
 extern const struct vb2_mem_ops vb2_vmalloc_memops;
 
+#ifdef CONFIG_HAS_DMA
+/* Publish CPU writes to an MMAP plane before buffer completion. May sleep. */
+void vb2_vmalloc_sync_for_device(struct vb2_buffer *vb, unsigned int plane);
+#endif
+
 #endif
