@@ -1,6 +1,7 @@
 # RMX6688 (realme GT7 / Dimensity 9400+ / MT6991) mainline bring-up
 
-> 状态更新：2026-12-07，Linux 7.3.5；**基带未READY回归已修复**（7.3 rebase 的 kthread nullfs 路径解析问题，6/6 冷启动 READY，见“基带未READY回归修复”）；#126 MT6379手电筒、#124 RTC、#122双麦克风、#120蓝牙验收基线保留。
+> 2026-12-15 更新，Linux 7.3.5。`linux-7.3` 和 `panvk-kbase` 已加入可选的 V4L2 硬解模块，实测范围见下文。
+> **基带未READY回归已修复**（7.3 rebase 的 kthread nullfs 路径解析问题，6/6 冷启动 READY，见“基带未READY回归修复”）。保留 #126 MT6379 手电筒、#124 RTC、#122 双麦克风、#120 蓝牙验收基线。
 > **s2idle基本功能已完成**：完全熄屏、音量下唤醒、桌面/触摸及Wi-Fi恢复。
 > 长期稳定性、整机功耗、电源键唤醒与deep仍待完成；ADSP/功放错误见下方“s2idle修复与验证”。
 
@@ -12,6 +13,7 @@
 |---|---|
 | CPU 频率 | `cpufreq-hw`(performance-domain):A720 339–2400 / X4 622–3300 / X925 798–3730 MHz |
 | UFS 存储 | 挂载 Ubuntu rootfs 正常启动 |
+| 视频硬解（可选） | [VCP / VDEC](drivers/misc/mediatek/vcp_probe/) 提供 stateful V4L2 M2M。`panvk-kbase` 真机验证 H.264 / HEVC 8 位至 1080p30，输出 NV12。 |
 | DRM + 面板 | EXDMA3+BLENDER+OUTPROC 新架构;1280×2800;**60/90/120/144Hz**;DSC 1.2;DPMS off/on;`mediatekdrmfb` fbdev 控制台 |
 | 显示颜色 | 强制 OVL 只 advertise 8-bit(历史原因:24.04 mutter 会选 10-bit XR30;当前 **26.10** 继续沿用 8-bit,颜色正常) |
 | 屏幕亮度 | AE031 面板 DCS `0x51`(非 PWM),自带 `backlight` 设备;保守上限 `0x800`/默认 `0x600`(厂商正常上限 `0xe0e`/硬件 `0xffe`),GNOME 滑块可调 |
@@ -63,6 +65,26 @@
 | USB-C DP Alt Mode / 外接显示 | FDT 有 `usb-dp-selector`/`dptx`/`edp-tx`;当前 USB-C 只做 host 数据,未移植 DP/eDP,外接屏未验证 |
 | USB device / gadget 模式 | 当前 `USB_MTU3_HOST=y` + mtk-xhci,只能做 host;要 adb/MTP/RNDIS 需重新启用 gadget(早期 CDC-ACM 见 `doc/archive/usb-gadget-progress-summary.md`) |
 | RTC 闹钟 / 定时唤醒 | #124基础计时已通；PMIC中断链、`wakealarm`、定时开机尚未实现。彻底关机后人工开机保时、长期漂移仍待验证。 |
+
+## VCP / VDEC 硬件视频解码（2026-12-15）
+
+`VCP_PROBE=1 ./build.sh` 额外生成手动加载的模块，默认关闭。使用与运行内核匹配的同一批模块，特别是带 DMA-BUF 同步修复的 `videobuf2-vmalloc.ko`。RMX6688 使用 LK 预载的 VCP 固件。以下为已验证环境下首次加载的顺序，在模块目录执行。
+
+```bash
+(
+    set -e
+    sudo insmod ./mt6991_vcp_probe.ko stage=3 hw_mb=64
+    echo 4 | sudo tee /sys/module/mt6991_vcp_probe/parameters/advance
+    for mod in mc videodev v4l2-dv-timings videobuf2-common videobuf2-memops videobuf2-vmalloc videobuf2-v4l2 v4l2-mem2mem; do
+        test -d "/sys/module/${mod//-/_}" || sudo insmod "./$mod.ko"
+    done
+    sudo insmod ./mt6991_vdec_test.ko
+)
+```
+
+`mt6991_vcp_probe` 注册 MM SMMU 页表后保留到重启。1080p 使用 64 MiB 池。`mt6991_vdec_test` 注册 `/dev/video32`（以内核日志为准），单实例接收 Annex B 码流，每个访问单元最多 130,944 字节。硬件输出 MM21，CPU 解平铺为 NV12，行距对齐到 4 字节。解码期间拒绝挂起，停流后的完整硬件挂起恢复待测。
+
+在 `panvk-kbase` 的 `7.3.5 #17` 上手动加载模块后，FFmpeg 和 GStreamer 的可见像素哈希与软解一致，`v4l2-compliance` 通过 55/55。Chromium 156 用原生 V4L2 播放 H.264，1080p 样本 36 帧零丢帧并收到 LAST。Firefox 需私有 FFmpeg 适配。`linux-7.3` 已同步解码器、DMA-BUF 同步、NV12 行距和排空轮询四项改动，仅核对源码，未单独编译或上机验证。
 
 ## 基带未READY回归修复（2026-12-07，7.3 rebase 的 VFS 改动）
 
