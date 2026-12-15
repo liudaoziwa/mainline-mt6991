@@ -376,11 +376,21 @@ if [ ! -f "$OUT/scripts/module.lds" ]; then
 	echo "  generated $OUT/scripts/module.lds"
 fi
 
+# Optional manual-load VCP and media modules for the RMX6688 desktop.
+vcp_spec=
+if [ "${VCP_PROBE:-0}" = 1 ]; then
+	vcp_spec="drivers/media/mc:mc.ko
+		drivers/media/v4l2-core:videodev.ko
+		drivers/media/common/videobuf2:videobuf2-common.ko
+		drivers/misc/mediatek/vcp_probe:mt6991_vcp_probe.ko"
+fi
+
 # Each spec is "<make -M dir>:<module.ko>".  KBUILD_MODPOST_WARN lets the .ko
 # carry the (exported by vmlinux) mbox/ipi symbols unresolved; they are
 # resolved against vmlinux at insmod time.  This avoids a full 'make modules'
 # (which build.sh does not otherwise do).
 for spec in \
+	$vcp_spec \
 	"drivers/misc/mediatek/scp:scp.ko" \
 	"drivers/misc/mediatek/eccci/fsm:ccci_fsm_scp.ko" \
 	"drivers/misc/mediatek/conn_scp:connscp.ko" \
@@ -396,7 +406,15 @@ for spec in \
 	# not exist for this module) may abort the script.
 	ko=$(find "$OUT/$mdir" "$mdir" -name "$mko" -print -quit 2>/dev/null || true)
 	if [ -n "$ko" ]; then
-		cp "$ko" "$K/$mko"
+		case "$mko" in
+		videodev.ko) extra="v4l2-mem2mem.ko v4l2-dv-timings.ko" ;;
+		videobuf2-common.ko) extra="videobuf2-memops.ko videobuf2-vmalloc.ko videobuf2-v4l2.ko" ;;
+		mt6991_vcp_probe.ko) extra="mt6991_vdec_test.ko" ;;
+		*) extra= ;;
+		esac
+		for module in $mko $extra; do
+			cp "${ko%/*}/$module" "$K/"
+		done
 		echo "  cached $ko -> $K/$mko"
 	else
 		echo "  WARNING: $mko not found ($mdir)"
