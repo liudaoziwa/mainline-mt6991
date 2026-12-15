@@ -53,14 +53,15 @@ static void set_pix(struct v4l2_pix_format_mplane *pix, u32 fourcc, u32 w, u32 h
 		    const struct v4l2_pix_format_mplane *src)
 {
 	bool raw = fourcc == V4L2_PIX_FMT_NV12;
+	u32 pitch = raw ? vdec_nv12_pitch(w) : 0;
 
 	*pix = (struct v4l2_pix_format_mplane) {
 		.width = w, .height = h, .pixelformat = fourcc,
 		.field = V4L2_FIELD_NONE, .num_planes = 1,
 		.colorspace = src->colorspace, .xfer_func = src->xfer_func,
 		.ycbcr_enc = src->ycbcr_enc, .quantization = src->quantization,
-		.plane_fmt[0].sizeimage = raw ? w * h * 3 / 2 : VDEC_PAYLOAD,
-		.plane_fmt[0].bytesperline = raw ? w : 0,
+		.plane_fmt[0].sizeimage = raw ? pitch * h * 3 / 2 : VDEC_PAYLOAD,
+		.plane_fmt[0].bytesperline = pitch,
 	};
 }
 
