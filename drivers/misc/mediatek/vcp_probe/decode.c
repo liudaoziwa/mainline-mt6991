@@ -700,7 +700,7 @@ static int prepare_frames(struct decoder *d)
 	return 0;
 }
 
-static void detile(u8 *out, const u8 *src, u32 width, u32 height, u32 stride, u32 tile)
+static void detile(u8 *out, u32 pitch, const u8 *src, u32 width, u32 height, u32 stride, u32 tile)
 {
 	u32 x, y;
 
@@ -708,14 +708,18 @@ static void detile(u8 *out, const u8 *src, u32 width, u32 height, u32 stride, u3
 		u32 row = y / tile * stride * tile + (y % tile) * 16;
 
 		for (x = 0; x < width; x += 16)
-			memcpy(out + y * width + x, src + row + x * tile, min(16U, width - x));
+			memcpy(out + x, src + row + x * tile, min(16U, width - x));
+		if (pitch > width)
+			memset(out + width, 0, pitch - width);
+		out += pitch;
 	}
 }
 
 static int capture(struct decoder *d, struct surface *s)
 {
 	u32 w = d->format.width, h = d->format.height;
-	u32 luma = w * h;
+	u32 pitch = d->stream ? vdec_nv12_pitch(w) : w;
+	u32 luma = pitch * h;
 	u32 size = luma + luma / 2;
 	void *out;
 
@@ -742,8 +746,8 @@ static int capture(struct decoder *d, struct surface *s)
 		out = d->output + d->length;
 	}
 	dma_rmb();
-	detile(out, d->link->hw + s->y, w, h, d->stride, 32);
-	detile(out + luma, d->link->hw + s->uv, w, h / 2, d->stride, 16);
+	detile(out, pitch, d->link->hw + s->y, w, h, d->stride, 32);
+	detile(out + luma, pitch, d->link->hw + s->uv, w, h / 2, d->stride, 16);
 	d->display++;
 	d->length += size;
 	if (d->stream)

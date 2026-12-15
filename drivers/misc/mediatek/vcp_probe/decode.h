@@ -2,10 +2,17 @@
 #ifndef MT6991_VDEC_H
 #define MT6991_VDEC_H
 
+#include <linux/align.h>
 #include <linux/videodev2.h>
 
 #define VDEC_SLOT_SIZE SZ_128K
 #define VDEC_PAYLOAD (VDEC_SLOT_SIZE - 128)
+
+/* Match the default GStreamer NV12 layout, including the chroma offset. */
+static inline u32 vdec_nv12_pitch(u32 width)
+{
+	return ALIGN(width, 4);
+}
 
 struct vdec_format {
 	u32 coded_w, coded_h, width, height;
