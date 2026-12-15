@@ -914,9 +914,30 @@ static int video_close(struct file *file)
 	return 0;
 }
 
+static __poll_t video_poll(struct file *file, poll_table *wait)
+{
+	struct context *c = file_ctx(file);
+	struct v4l2_m2m_ctx *m = c->fh.m2m_ctx;
+	struct vb2_queue *src = v4l2_m2m_get_src_vq(m);
+	struct vb2_queue *dst = v4l2_m2m_get_dst_vq(m);
+	__poll_t mask;
+
+	guard(mutex)(&video_lock);
+	mask = v4l2_m2m_poll(file, m, wait);
+	/* During drain, userspace may hold every CAPTURE buffer and have
+	 * reclaimed all OUTPUT buffers. Keep the poll waiter for the delayed
+	 * pictures and LAST until the compositor returns a buffer.
+	 */
+	if ((mask & EPOLLERR) && READ_ONCE(c->draining) && !cancelled(&c->stream) &&
+	    vb2_is_streaming(src) && vb2_is_streaming(dst) && !src->error && !dst->error &&
+	    list_empty(&src->queued_list) && list_empty(&dst->queued_list))
+		mask &= ~EPOLLERR;
+	return mask;
+}
+
 static const struct v4l2_file_operations fops = {
 	.owner = THIS_MODULE, .open = video_open, .release = video_close,
-	.poll = v4l2_m2m_fop_poll, .mmap = v4l2_m2m_fop_mmap, .unlocked_ioctl = video_ioctl2,
+	.poll = video_poll, .mmap = v4l2_m2m_fop_mmap, .unlocked_ioctl = video_ioctl2,
 };
 
 int mt6991_video_register(void)
