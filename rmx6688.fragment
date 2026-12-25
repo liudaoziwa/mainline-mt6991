@@ -255,12 +255,6 @@ CONFIG_PHY_MTK_MIPI_DSI=y
 # The ae031 panel driver (1280x2800, DSI video mode, DSC)
 CONFIG_DRM_PANEL_AE031_DSI_VDO=y
 
-# --- GPU (ARM Immortalis-G925) ---------------------------------------------
-# panthor is the mainline DRM driver for ARMv9 Mali/Immortalis GPUs.
-# Must be built-in (=y) because there are no kernel modules on the rootfs.
-# Dependencies (DRM_SCHED, DRM_GPUVM, DRM_EXEC, DRM_TTM) are already =y above.
-CONFIG_DRM_PANTHOR=y
-
 # --- udmabuf (DMA-BUF userspace allocator) ---------------------------------
 # KWin creates its software RenderDevice from /dev/udmabuf.  Without it,
 # DrmGpu registers the KMS node (card0) as a fallback render device; on this
