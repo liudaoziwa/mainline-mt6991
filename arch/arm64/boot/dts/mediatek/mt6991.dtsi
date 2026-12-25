@@ -806,6 +806,8 @@
 	dsi0: dsi@32490000 {
 		compatible = "mediatek,mt6991-dsi";
 		reg = <0x0 0x32490000 0x0 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
 		interrupts = <GIC_SPI 450 IRQ_TYPE_LEVEL_HIGH 0>;
 		clocks = <&mmsys1 CLK_MM1_DISP_DSI0>,
 			 <&mmsys1 CLK_MM1_MOD1>,

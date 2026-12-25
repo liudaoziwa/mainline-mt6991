@@ -118,16 +118,9 @@
 		};
 
 		/*
-		 * The vendor reserved the whole bootloader VRAM (0xfd6b0000 +
-		 * 0x2940000, no-map).  We need part of it for the DRM
-		 * framebuffer: the display SMMU (managed by the bootloader,
-		 * not by mainline) only translates the addresses the
-		 * bootloader mapped, so a normal CMA buffer faults and the
-		 * EXDMA freezes.  Disable the vendor reservation and replace
-		 * it with two regions:
-		 *  - the first buffer keeps simplefb / the console alive
-		 *  - the second buffer becomes a shared-dma-pool for the DRM
-		 *    dumb buffer so EXDMA3 fetches a mapped address.
+		 * Replace the vendor VRAM reservation with a console buffer
+		 * and the legacy DRM pool. Together they extend 20.5 MiB past
+		 * the vendor end (0xffff0000). OVL currently uses CMA instead.
 		 */
 		fb-console@fd6b0000 {
 			compatible = "mediatek,framebuffer";
@@ -135,16 +128,9 @@
 			no-map;
 		};
 
-	drm_fb_pool: drm-fb-pool@fe470000 {
-		compatible = "shared-dma-pool";
-		/*
-		 * OVL internal DMA pool for dummy/conversion buffers.
-		 * One 12800x2800x4 framebuffer needs ~137 MiB but those
-		 * are allocated from CMA, not here.  This pool is for
-		 * the OVL driver's internal scratch allocations; 48 MiB
-		 * provides headroom.
-		 */
-		reg = <0x0 0xfe470000 0x0 0x03000000>;
+		drm_fb_pool: drm-fb-pool@fe470000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0xfe470000 0x0 0x03000000>;
 			/*
 			 * Must be no-map: dma_init_coherent_memory() memremaps
 			 * the region and the kernel refuses to alias System RAM.
