@@ -83,4 +83,5 @@ int mt6991_get_fmeter_id(enum FMETER_ID fid);
 unsigned int mt6991_get_fmeter_freq(unsigned int id, enum  FMETER_TYPE type);
 int mt6991_subsys_freq_register(struct fm_subsys *fm, unsigned int size);
 void mt6991_fmeter_set_ops(const struct fmeter_ops *ops);
+int clk_fmeter_mt6991_init(void);
 #endif

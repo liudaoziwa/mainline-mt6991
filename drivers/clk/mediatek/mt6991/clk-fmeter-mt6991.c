@@ -7,7 +7,6 @@
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
-#include <linux/platform_device.h>
 #include <linux/slab.h>
 
 #include "clk-fmeter-vendor.h"
@@ -151,7 +150,7 @@ static struct fmeter_data subsys_fm[] = {
 		PTPPLL_CON0, PTPPLL_CON1, SUBSYS_NULL_OFS, PTPPLL_FQMTR_CON0, PTPPLL_FQMTR_CON1},
 };
 
-const char *comp_list[] = {
+static const char * const comp_list[] __initconst = {
 	[FM_CKSYS] = "mediatek,mt6991-cksys",
 	[FM_CKSYS_GP2] = "mediatek,mt6991-cksys_gp2",
 	[FM_APMIXEDSYS] = "mediatek,mt6991-apmixedsys",
@@ -931,78 +930,35 @@ static unsigned int mt6991_fm_freq(unsigned int id,
 	return FT_NULL;
 }
 
-static void __iomem *get_base_from_comp(const char *comp)
-{
-	struct device_node *node;
-	static void __iomem *base;
-
-	node = of_find_compatible_node(NULL, NULL, comp);
-	if (node) {
-		base = of_iomap(node, 0);
-		if (!base) {
-			pr_err("%s() can't find iomem for %s\n",
-					__func__, comp);
-			return ERR_PTR(-EINVAL);
-		}
-
-		return base;
-	}
-
-	pr_err("%s can't find compatible node\n", __func__);
-
-	return ERR_PTR(-EINVAL);
-}
-
 /*
  * init functions
  */
 
-static struct fmeter_ops fm_ops = {
+static const struct fmeter_ops fm_ops = {
 	.get_fmeter_clks = mt6991_fm_get_clks,
 	.get_fmeter_freq = mt6991_fm_freq,
 };
 
-static int clk_fmeter_mt6991_probe(struct platform_device *pdev)
+int __init clk_fmeter_mt6991_init(void)
 {
+	struct device_node *node;
 	int i;
 
 	for (i = 0; i < FM_SYS_NUM; i++) {
-		fm_base[i] = get_base_from_comp(comp_list[i]);
-		if (IS_ERR(fm_base[i]))
-			goto ERR;
-
+		node = of_find_compatible_node(NULL, NULL, comp_list[i]);
+		if (!node)
+			goto err;
+		fm_base[i] = of_iomap(node, 0);
+		of_node_put(node);
+		if (!fm_base[i])
+			goto err;
 	}
 
 	mt6991_fmeter_set_ops(&fm_ops);
-
 	return 0;
-ERR:
-	pr_err("%s(%s) can't find base\n", __func__, comp_list[i]);
-
-	return -EINVAL;
+err:
+	pr_err("%s: cannot map %s\n", __func__, comp_list[i]);
+	while (i--)
+		iounmap(fm_base[i]);
+	return -ENODEV;
 }
-
-static struct platform_driver clk_fmeter_mt6991_drv = {
-	.probe = clk_fmeter_mt6991_probe,
-	.driver = {
-		.name = "clk-fmeter-mt6991",
-		.owner = THIS_MODULE,
-	},
-};
-
-int __init clk_fmeter_init(void)
-{
-	static struct platform_device *clk_fmeter_dev;
-
-	clk_fmeter_dev = platform_device_register_simple("clk-fmeter-mt6991", -1, NULL, 0);
-	if (IS_ERR(clk_fmeter_dev))
-		pr_warn("unable to register clk-fmeter device");
-
-	return platform_driver_register(&clk_fmeter_mt6991_drv);
-}
-
-static void __exit clk_fmeter_exit(void)
-{
-	platform_driver_unregister(&clk_fmeter_mt6991_drv);
-}
-
