@@ -214,6 +214,8 @@ retry_push:
  * echoed.
  */
 #define CCCI_FS_OP_OPEN		0x1001
+#define CCCI_FS_OP_SEEK		0x1002
+#define CCCI_FS_OP_READ		0x1003
 #define CCCI_FS_OP_CLOSE	0x1005
 #define CCCI_FS_OP_CREATE_DIR	0x1007
 #define CCCI_FS_OP_GET_SIZE	0x1009
@@ -236,6 +238,8 @@ retry_push:
 #define FS_PATH_MAX		64
 #define FS_HANDLE_MAX		1000
 #define FS_ERR_NOT_FOUND	((u32)-9)
+#define FS_ERR_BAD_HANDLE	(-10)
+#define FS_ERR_IO		(-18)
 /* 0x1026 reply is hdr(16)+8+{8,4,4,nread,4} TLVs = 64 + ALIGN(nread,4), and
  * ccci_alloc_skb() rejects anything above SKB_4K (CCCI_MTU+128 = 3584).
  * Stock mdinit is capped even lower by port_dev_write()'s
@@ -1096,6 +1100,41 @@ static const struct kernel_param_ops fs_op_ops_param = {
 	.get = fs_op_ops_get,
 };
 module_param_cb(ops, &fs_op_ops_param, NULL, 0644);
+
+/* First carrier file transactions only. Avoid console I/O in the FS worker. */
+static char fs_mcf_log[4096];
+static size_t fs_mcf_len;
+
+static void fs_mcf_note(const char *path, u32 op, u32 hd, u32 pos, u32 arg,
+			s32 result)
+{
+	size_t len = fs_mcf_len;
+
+	if (len > sizeof(fs_mcf_log) - 144 ||
+	    (!strstr(path, ".mcfopota") && !strstr(path, ".mcfnwota")))
+		return;
+
+	len += scnprintf(fs_mcf_log + len, sizeof(fs_mcf_log) - len,
+			 "%04x hd=%u pos=%u arg=%u ret=%d %s\n",
+			 op, hd, pos, arg, result, path);
+	/* The serialized dispatcher publishes complete lines to fs_mcf_get(). */
+	smp_store_release(&fs_mcf_len, len);
+}
+
+static int fs_mcf_get(char *buf, const struct kernel_param *kp)
+{
+	/* Pair with fs_mcf_note(): the published prefix is immutable. */
+	size_t len = smp_load_acquire(&fs_mcf_len);
+
+	memcpy(buf, fs_mcf_log, len);
+	return len;
+}
+
+static const struct kernel_param_ops fs_mcf_param = {
+	.get = fs_mcf_get,
+};
+module_param_cb(mcf_io, &fs_mcf_param, NULL, 0400);
+
 #define FS_FIND_SLOTS		4
 #define FS_FIND_MAX_NAMES	64
 #define FS_FIND_NAME_MAX	48
@@ -1417,7 +1456,7 @@ static u32 fs_nout(u32 op)
 	case CCCI_FS_OP_GET_SIZE:
 	case CCCI_FS_OP_GET_INFO:
 		return 2;
-	case 0x1003:
+	case CCCI_FS_OP_READ:
 	case CCCI_FS_OP_FIND_FIRST:
 	case CCCI_FS_OP_FIND_NEXT:
 	case CCCI_FS_OP_CMPT_WRITE:
@@ -1436,6 +1475,8 @@ static u32 fs_nout(u32 op)
  *   [ccci header][u32 op | 0xffff0000][u32 n_entry][u32 len_i][u32 data_i]...
  *
  * 0x1001/0x1005/0x1021/0x1016/0x1017 -> one u32 (handle / status)
+ * 0x1002 Seek                         -> {4 new position or error}
+ * 0x1003 Read                         -> {4 ret, 4 nread, nread bytes}
  * 0x1009 GetFileSize                  -> {4 ret, 4 size}
  * 0x1012/0x1013 FindFirst/FindNext    -> {4 ret, 52 dentry, 0 name}
  * 0x1024 CMPT_Write                   -> {8 {mask, err}, 4 handle, 4 written}
@@ -1607,6 +1648,46 @@ static int port_fs_reply(struct port_t *port, struct sk_buff *skb)
 	return ret;
 }
 
+/* Ordinary Open/Seek/Read uses a cursor per handle. Unlike CMPT_READ,
+ * two opens of the same path must not share the continuation position.
+ */
+static s32 fs_plain_seek(struct file *file, u32 pos, s32 delta, u32 whence)
+{
+	loff_t base;
+
+	switch (whence) {
+	case SEEK_SET:
+		base = 0;
+		break;
+	case SEEK_CUR:
+		base = pos;
+		break;
+	case SEEK_END:
+		base = i_size_read(file_inode(file));
+		break;
+	default:
+		return FS_ERR_BAD_HANDLE;
+	}
+	if (base < -(loff_t)delta || base > (loff_t)S32_MAX - delta)
+		return FS_ERR_IO;
+	return base + delta;
+}
+
+static s32 fs_plain_read(struct file *file, u32 pos, u32 want)
+{
+	loff_t offset = pos;
+	ssize_t got;
+
+	if (!want)
+		return 0;
+	/* MCF retries a positive short read. Keep every reply within one skb. */
+	got = kernel_read(file, fs_vfs_buf, min_t(u32, want, FS_READ_MAX_DATA),
+			  &offset);
+	if (got < 0 || offset > U32_MAX)
+		return FS_ERR_IO;
+	return got;
+}
+
 static int port_fs_dispatch(struct port_t *port, const struct ccci_header *reqp,
 			    const u8 *grp, u32 glen)
 {
@@ -1622,13 +1703,24 @@ static int port_fs_dispatch(struct port_t *port, const struct ccci_header *reqp,
 	char vp[FS_VPATH_MAX];
 	u32 op, n = 0, total, off;
 	u32 nreq, i;
+	u32 cursor_hd = 0, cursor_pos = 0;
 	int ret;
 
 	op = *(const u32 *)grp;
 	fs_parse_req(grp, glen, rdata, rlen, &nreq);
 
-	fs_path_ascii(rdata[0], rlen[0], path, sizeof(path));
-	fs_path_clean(path);
+	if (op == CCCI_FS_OP_READ || op == CCCI_FS_OP_SEEK) {
+		u32 hd = fs_field(rdata[0], rlen[0], 0);
+
+		if (hd && hd <= FS_HANDLE_MAX && fs_handle_used[hd] &&
+		    fs_handle_file[hd])
+			cursor_hd = hd;
+		strscpy(path, cursor_hd ? fs_handle_path[hd] : "<invalid>",
+			sizeof(path));
+	} else {
+		fs_path_ascii(rdata[0], rlen[0], path, sizeof(path));
+		fs_path_clean(path);
+	}
 	fs_op_census(op, path);
 
 	if (nreq > CCCI_FS_MAX_REQ_TLV ||
@@ -1687,6 +1779,39 @@ static int port_fs_dispatch(struct port_t *port, const struct ccci_header *reqp,
 				path, fs_handle_size[h]);
 		fs_tlv_u32(&tlvs[0], &words[0], h);
 		n = 1;
+		break;
+	}
+	case CCCI_FS_OP_SEEK:
+	case CCCI_FS_OP_READ: {
+		bool seek = op == CCCI_FS_OP_SEEK;
+		u32 hd = cursor_hd, pos = fs_pos[hd];
+		u32 arg = fs_field(rdata[1], rlen[1], 0);
+		s32 result = FS_ERR_BAD_HANDLE;
+
+		if (hd && rlen[0] == 4 && rlen[1] == 4) {
+			if (seek && nreq == 3 && rlen[2] == 4)
+				result = fs_plain_seek(fs_handle_file[hd], pos, (s32)arg,
+						       fs_field(rdata[2], rlen[2], 0));
+			else if (!seek && nreq == 2)
+				result = fs_plain_read(fs_handle_file[hd], pos, arg);
+		}
+		fs_mcf_note(path, op, hd, pos, arg, result);
+		if (result < 0)
+			cursor_hd = 0;
+		else
+			cursor_pos = seek ? (u32)result : pos + result;
+		if (seek) {
+			fs_tlv_u32(&tlvs[0], &words[0], result);
+			n = 1;
+		} else {
+			u32 got = result < 0 ? 0 : result;
+
+			fs_tlv_u32(&tlvs[0], &words[0], result < 0 ? result : 0);
+			fs_tlv_u32(&tlvs[1], &words[1], got);
+			tlvs[2].len = got;
+			tlvs[2].data = fs_vfs_buf;
+			n = 3;
+		}
 		break;
 	}
 	case CCCI_FS_OP_CLOSE:
@@ -2008,6 +2133,8 @@ wr_reply:
 					fpos = fsz - min((loff_t)off, fsz);
 				else
 					fpos = min((loff_t)off, fsz);
+			} else if (flags & 1) {
+				fpos = 0;
 			} else {
 				fpos = min((loff_t)fs_rpos_get(path), fsz);
 			}
@@ -2047,6 +2174,7 @@ wr_reply:
 						"off=%u ln=%u hd=%u\n",
 						path, flags, off, rmax, handle);
 			}
+			fs_handle_release(handle);
 			n = 5;
 			break;
 		}
@@ -2074,6 +2202,11 @@ wr_reply:
 		tlvs[3].data = data;
 		fs_tlv_u32(&tlvs[4], &words[4], handle);
 		n = 5;
+		/* FS_CMPT_ReadEx_Wrap repeats CLOSE on each short read in
+		 * the last 16 KiB. Keep the handle until completion or EOF.
+		 */
+		if ((flags & 0x10) && (!nread || nread == rmax))
+			fs_handle_release(handle);
 		break;
 	}
 	case CCCI_FS_OP_FIND_FIRST: {
@@ -2201,11 +2334,6 @@ wr_reply:
 		n = 2;
 		break;
 	default: {
-		char dst[FS_PATH_MAX];
-
-		dst[0] = '\0';
-		if (nreq >= 2 && rlen[1])
-			fs_path_ascii(rdata[1], rlen[1], dst, sizeof(dst));
 		/*
 		 * Do NOT log this per call: the console is 115200 baud and
 		 * one line costs ~11 ms, which is most of a FS round trip.
@@ -2214,7 +2342,6 @@ wr_reply:
 		 * time out and assert.  Count instead; the census is read on
 		 * demand from /sys/module/ccci_port/parameters/ops.
 		 */
-		fs_op_census(op, dst);
 		fs_tlv_u32(&tlvs[0], &words[0], 0);
 		n = fs_nout(op);
 		for (i = 1; i < n; i++) {
@@ -2223,6 +2350,12 @@ wr_reply:
 		}
 		break;
 	}
+	}
+
+	if (op == CCCI_FS_OP_OPEN) {
+		u32 hd = words[0] <= FS_HANDLE_MAX ? words[0] : 0;
+
+		fs_mcf_note(path, op, hd, 0, fs_handle_size[hd], (s32)words[0]);
 	}
 
 	total = hdr_len + 8;
@@ -2295,6 +2428,8 @@ wr_reply:
 		ccci_free_skb(reply);
 		return ret;
 	}
+	if (cursor_hd)
+		fs_pos[cursor_hd] = cursor_pos;
 	return 0;
 }
 
@@ -2352,4 +2487,3 @@ struct port_ops char_port_ops = {
 	.dump_info = &port_char_dump_info,
 	.md_state_notify = port_char_md_state_notify,
 };
-
