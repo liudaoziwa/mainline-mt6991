@@ -71,11 +71,13 @@ gcc)
 	unset LLVM
 	HOST_CC=${CROSS_COMPILE:-}gcc
 	HOST_STRIP=${CROSS_COMPILE:-}strip
+	NM=${CROSS_COMPILE:-}nm
 	;;
 clang|llvm|lld)
 	export LLVM=${LLVM:-1}
 	HOST_CC=clang${LLVM#1}
 	HOST_STRIP=llvm-strip${LLVM#1}
+	NM=llvm-nm${LLVM#1}
 	;;
 *)
 	echo "TOOLCHAIN must be clang (default) or gcc" >&2
@@ -224,6 +226,8 @@ fail=0
 for o in CONFIG_FB=y CONFIG_FB_SIMPLE=y CONFIG_FRAMEBUFFER_CONSOLE=y \
 	 CONFIG_MEDIATEK_WATCHDOG=y CONFIG_PSTORE_RAM=y CONFIG_PSTORE_CONSOLE=y \
 	 CONFIG_CMDLINE_FORCE=y CONFIG_SERIAL_8250_MT6577=y \
+	 CONFIG_ARM_MEDIATEK_CPUFREQ_HW=y \
+	 CONFIG_DRM_PANTHOR=y \
 	 CONFIG_BLK_DEV_INITRD=y CONFIG_LOGO=y \
 	 CONFIG_ARM64_EMBEDDED_DTB=y CONFIG_INITRAMFS_FORCE=y \
 	 CONFIG_DRM_MEDIATEK=y CONFIG_MTK_MMSYS=y CONFIG_MTK_CMDQ=y \
@@ -255,6 +259,10 @@ if grep -qx "CONFIG_DRM_SIMPLEDRM=y" "$OUT/.config"; then
 	echo "  PROBLEM CONFIG_DRM_SIMPLEDRM=y conflicts with FB_SIMPLE"
 	fail=1
 fi
+if grep -q '^CONFIG_MALI_MIDGARD=[ym]' "$OUT/.config"; then
+	echo "  PROBLEM KBase conflicts with Panthor"
+	fail=1
+fi
 grep -q "^CONFIG_INITRAMFS_SOURCE=\"$IRFS/cpio_list\"" "$OUT/.config" \
 	&& echo "  ok      CONFIG_INITRAMFS_SOURCE" || { echo "  MISSING CONFIG_INITRAMFS_SOURCE"; fail=1; }
 grep -q "^CONFIG_ARM64_EMBEDDED_DTB_SOURCE=\"arch/arm64/boot/dts/$DTB\"" "$OUT/.config" \
@@ -262,6 +270,13 @@ grep -q "^CONFIG_ARM64_EMBEDDED_DTB_SOURCE=\"arch/arm64/boot/dts/$DTB\"" "$OUT/.
 	|| { echo "  MISSING CONFIG_ARM64_EMBEDDED_DTB_SOURCE -> $(grep '^CONFIG_ARM64_EMBEDDED_DTB_SOURCE' "$OUT/.config" || echo 'not present')"; fail=1; }
 echo "  cmdline $(grep '^CONFIG_CMDLINE=' "$OUT/.config")"
 [ "$fail" = 0 ] || { echo "config verification FAILED"; exit 1; }
+
+# A timestamp-preserving sync can leave an older driver newer than its source.
+cpufreq_obj="$OUT/drivers/cpufreq/mediatek-cpufreq-hw.o"
+if [ -f "$cpufreq_obj" ] && ! grep -aFq 'mediatek,mt6991-cpufreq-hw' "$cpufreq_obj"; then
+	echo "  stale CPUFreq object without MT6991 support -> rebuilding"
+	rm -f "$cpufreq_obj"
+fi
 
 echo "==> [3/6] DTB"
 # Build only our board's DTB, not the whole tree: an unrelated DTB failing
@@ -318,26 +333,7 @@ if [ "$(cat "$OUT/include/generated/utsrelease.h" 2>/dev/null)" \
 	echo "  utsrelease.h refreshed to $want"
 fi
 
-# External modules embed the vermagic of the kernel release they were built
-# against, and every commit changes $(git describe) -> UTS_RELEASE.  kbuild
-# considers an unchanged .o up to date and never re-runs modpost, so a .ko
-# cached at the repo root keeps the OLD release and the running kernel then
-# refuses it: init_module() -> -ENOEXEC -> "Exec format error" in the init
-# log, and with scp.ko gone the SCP never comes up so the modem stalls at HS1.
-# Compare the cached .ko against the release we just built and drop its
-# modpost inputs so kbuild relinks with the current string.
 want="$want SMP preempt mod_unload aarch64"
-relink_if_stale() {
-	local mdir=$1 mko=$2 ko
-	ko=$(find "$mdir" -name "$mko" -print -quit 2>/dev/null || true)
-	[ -n "$ko" ] || return 0
-	if grep -q -a -F "$want" "$ko"; then
-		return 0
-	fi
-	echo "  stale $mko (vermagic != $want) -> relinking"
-	find "$mdir" \( -name '*.mod.c' -o -name '*.mod.o' \
-		-o -name "$mko" -o -name 'modules.order' \) -exec rm -f {} +
-}
 
 # scripts/Makefile.modfinal's "%.ko" pattern rule lists
 # $(objtree)/scripts/module.lds as a prerequisite.  Under O=out that file only
@@ -362,78 +358,40 @@ if [ ! -f "$OUT/scripts/module.lds" ]; then
 	echo "  generated $OUT/scripts/module.lds"
 fi
 
-# Optional manual-load VCP and media modules for the RMX6688 desktop.
-vcp_spec=
-if [ "${VCP_PROBE:-0}" = 1 ]; then
-	vcp_spec="drivers/media/mc:mc.ko
-		drivers/media/v4l2-core:videodev.ko
-		drivers/media/common/videobuf2:videobuf2-common.ko
-		drivers/misc/mediatek/vcp_probe:mt6991_vcp_probe.ko"
-fi
-
-# Each spec is "<make -M dir>:<module.ko>".  KBUILD_MODPOST_WARN lets the .ko
-# carry the (exported by vmlinux) mbox/ipi symbols unresolved; they are
-# resolved against vmlinux at insmod time.  This avoids a full 'make modules'
-# (which build.sh does not otherwise do).
-for spec in \
-	$vcp_spec \
-	"drivers/misc/mediatek/scp:scp.ko" \
-	"drivers/misc/mediatek/eccci/fsm:ccci_fsm_scp.ko" \
-	"drivers/misc/mediatek/conn_scp:connscp.ko" \
-	"drivers/misc/mediatek/sensorhub_probe:sensorhub_probe.ko" \
-	"drivers/clk/mediatek/mt6991:clk-mt6991-drv.ko"; do
-	mdir=${spec%%:*}; mko=${spec##*:}
-	relink_if_stale "$mdir" "$mko"
+# External M= modules land in the source directory, not O=. Force the
+# final link (including vermagic) but keep incremental object compilation.
+build_modules() {
+	local dir=$1 name ko
+	shift
+	for name in "$@"; do
+		rm -f "$dir/$name.ko" "$dir/$name.mod.o"
+	done
 	ARCH=arm64 make O="$OUT" -j"$JOBS" KBUILD_MODPOST_WARN=1 \
-		M="$mdir" modules 2>&1 | tail -3
-	# With O=out the external-module .ko still lands in-tree under $mdir.
-	# -print -quit + "|| true": under 'set -euo pipefail' neither a piped
-	# head (SIGPIPE on find) nor find's own exit 1 (a $OUT/$mdir that does
-	# not exist for this module) may abort the script.
-	ko=$(find "$OUT/$mdir" "$mdir" -name "$mko" -print -quit 2>/dev/null || true)
-	if [ -n "$ko" ]; then
-		case "$mko" in
-		videodev.ko) extra="v4l2-mem2mem.ko v4l2-dv-timings.ko" ;;
-		videobuf2-common.ko) extra="videobuf2-memops.ko videobuf2-vmalloc.ko videobuf2-v4l2.ko" ;;
-		mt6991_vcp_probe.ko) extra="mt6991_vdec_test.ko" ;;
-		*) extra= ;;
-		esac
-		for module in $mko $extra; do
-			cp "${ko%/*}/$module" "$K/"
-		done
-		echo "  cached $ko -> $K/$mko"
-	else
-		echo "  WARNING: $mko not found ($mdir)"
-	fi
-done
+		M="$dir" modules 2>&1 | tail -8
+	for name in "$@"; do
+		ko="$dir/$name.ko"
+		if ! grep -Fxq "$name.o" "$dir/modules.order" ||
+		   [ ! -s "$ko" ] || [ "$(modinfo -F vermagic "$ko")" != "$want" ]; then
+			echo "FAILED: missing or incompatible $ko (expected $want)" >&2
+			exit 1
+		fi
+		cp "$ko" "$K/"
+	done
+}
 
-# gps_drv_dl_v062.ko ---
-# Vendor MT6991 GPS data-link driver (module).  Its Kbuild is gated on
-# CONFIG_MTK_GPS_SUPPORT=y and resolves the built-in conninfra API through the
-# kernel symvers, so refresh Module.symvers from vmlinux.symvers first (the
-# in-tree Module.symvers is only regenerated by 'make modules').
-if [ -f "$OUT/vmlinux.symvers" ]; then
-	cp -f "$OUT/vmlinux.symvers" "$OUT/Module.symvers"
+cp -f "$OUT/vmlinux.symvers" "$OUT/Module.symvers"
+build_modules drivers/clk/mediatek/mt6991 clk-mt6991-drv
+build_modules drivers/misc/mediatek/scp rv/scp
+build_modules drivers/misc/mediatek/eccci/fsm ccci_fsm_scp
+build_modules drivers/misc/mediatek/conn_scp connscp
+build_modules drivers/misc/mediatek/sensorhub_probe sensorhub_probe
+CONFIG_MTK_GPS_SUPPORT=y build_modules drivers/misc/mediatek/connectivity/gps/data_link/plat/v062 gps_drv_dl_v062
+if [ "${VCP_PROBE:-0}" = 1 ]; then
+	build_modules drivers/media/mc mc
+	build_modules drivers/media/v4l2-core videodev v4l2-dv-timings v4l2-mem2mem
+	build_modules drivers/media/common/videobuf2 videobuf2-common videobuf2-memops videobuf2-vmalloc videobuf2-v4l2
+	build_modules drivers/misc/mediatek/vcp_probe mt6991_vcp_probe mt6991_vdec_test
 fi
-ARCH=arm64 make O="$OUT" -j"$JOBS" KBUILD_MODPOST_WARN=1 CONFIG_MTK_GPS_SUPPORT=y \
-	M=drivers/misc/mediatek/connectivity/gps/data_link/plat/v062 modules 2>&1 | tail -3
-mdir=drivers/misc/mediatek/connectivity/gps/data_link/plat/v062
-relink_if_stale "$mdir" gps_drv_dl_v062.ko
-ko=$(find "$OUT/$mdir" "$mdir" -name 'gps_drv_dl_v062.ko' -print -quit 2>/dev/null || true)
-if [ -n "$ko" ]; then
-	cp "$ko" "$K/gps_drv_dl_v062.ko"
-	echo "  cached $ko -> $K/gps_drv_dl_v062.ko"
-else
- echo "  WARNING: gps_drv_dl_v062.ko not found"
-fi
-
-for ko in scp.ko ccci_fsm_scp.ko connscp.ko clk-mt6991-drv.ko \
-		gps_drv_dl_v062.ko sensorhub_probe.ko; do
-	if [ ! -s "$K/$ko" ]; then
-		echo "FAILED: required initramfs module was not built: $K/$ko" >&2
-		exit 1
-	fi
-done
 
 echo "==> [5/6] initramfs cpio_list"
 # Regenerate now that this run's .ko are cached, then link.
@@ -443,6 +401,36 @@ cat "$IRFS/cpio_list"
 
 echo "==> [6/6] kernel Image (this is the long part)"
 ARCH=arm64 make O="$OUT" -j"$JOBS" Image
+
+# The embedded DTB also contains the compatible string, so check the linked driver.
+if ! grep -q ' cpufreq_mtk_mt6991_variant$' "$OUT/System.map"; then
+	echo "FAILED: MT6991 CPUFreq variant missing from the linked kernel" >&2
+	exit 1
+fi
+echo "  ok      MT6991 CPUFreq variant linked"
+
+# KBUILD_MODPOST_WARN permits imports from other external modules. Check
+# strong imports against this Image and only earlier providers in load order.
+check_imports() {
+	local exports="$OUT/.rmx6688-exports" mod missing
+	cut -f2 "$OUT/vmlinux.symvers" > "$exports"
+	for mod in "$@"; do
+		missing=$("$NM" -u "$mod.ko" | awk 'NR == FNR { seen[$1]=1; next }
+			$1 == "U" && !($2 in seen) { print $2 }' "$exports" -)
+		if [ -n "$missing" ]; then
+			echo "FAILED: $mod.ko unresolved: $missing" >&2
+			exit 1
+		fi
+		"$NM" --defined-only "$mod.ko" | awk '$3 ~ /^__ksymtab_/ {
+			sub(/^__ksymtab_/, "", $3); print $3 }' >> "$exports"
+		echo "  ok      $mod.ko ($want)"
+	done
+}
+check_imports clk-mt6991-drv scp ccci_fsm_scp connscp sensorhub_probe gps_drv_dl_v062
+if [ "${VCP_PROBE:-0}" = 1 ]; then
+	check_imports mc videodev v4l2-dv-timings videobuf2-common videobuf2-memops \
+		videobuf2-vmalloc videobuf2-v4l2 v4l2-mem2mem mt6991_vcp_probe mt6991_vdec_test
+fi
 
 # gen_init_cpio only *warns* (exit 0) about lines it cannot parse and silently
 # drops them; if /init is dropped the image has no init and the kernel panics
