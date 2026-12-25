@@ -19,6 +19,7 @@
 #include "clk-mtk.h"
 #include "clk-mux.h"
 #include "clk-gate.h"
+#include "clk-fmeter-vendor.h"
 
 #include <dt-bindings/clock/mt6991-clk.h>
 
@@ -5917,18 +5918,10 @@ static const struct of_device_id of_match_clk_mt6991[] = {
 	}
 };
 
-extern int clk_fmeter_init(void);
-static bool clk_fmeter_bringup;
-
 static int clk_mt6991_probe(struct platform_device *pdev)
 {
 	int (*clk_probe)(struct platform_device *pd);
 	int r;
-
-	if (!clk_fmeter_bringup) {
-		clk_fmeter_bringup = true;
-		clk_fmeter_init();
-	}
 
 	clk_probe = of_device_get_match_data(&pdev->dev);
 	if (!clk_probe)
@@ -5952,6 +5945,20 @@ static struct platform_driver clk_mt6991_drv = {
 	},
 };
 
-module_platform_driver(clk_mt6991_drv);
-MODULE_LICENSE("GPL");
+static int __init clk_mt6991_init(void)
+{
+	int ret;
 
+	ret = platform_driver_register(&clk_mt6991_drv);
+	if (ret)
+		return ret;
+
+	/* The clock providers are required even if metering is unavailable. */
+	ret = clk_fmeter_mt6991_init();
+	if (ret)
+		pr_warn("mt6991: frequency meter unavailable: %d\n", ret);
+	return 0;
+}
+/* The clock providers and built-in fmeter dispatch retain module callbacks. */
+module_init(clk_mt6991_init);
+MODULE_LICENSE("GPL");
