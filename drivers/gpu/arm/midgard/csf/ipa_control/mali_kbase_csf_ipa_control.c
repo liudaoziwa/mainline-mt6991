@@ -273,6 +273,18 @@ static void kbase_ipa_ctrl_rate_change_worker(struct work_struct *data)
 
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 
+	/* A queued rate change may outlive an active interval. Once the
+	 * final sample has been taken, leave TIMER off until session_gpu_start().
+	 * GPU ready alone doesn't exclude CSF sleep or a soft reset.
+	 */
+	if (ipa_ctrl->sampling_paused) {
+		spin_lock(&ipa_ctrl->lock);
+		ipa_ctrl->cur_gpu_rate = (u32)atomic_read(&listener_data->rate);
+		spin_unlock(&ipa_ctrl->lock);
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+		return;
+	}
+
 	if (!kbdev->pm.backend.gpu_ready) {
 #if IS_ENABLED(CONFIG_MALI_MIDGARD_DVFS) && IS_ENABLED(CONFIG_MALI_MTK_DVFS_POLICY)
 		u32 clk_rate_hz = (u32)atomic_read(&listener_data->rate);
@@ -294,7 +306,10 @@ static void kbase_ipa_ctrl_rate_change_worker(struct work_struct *data)
 	spin_lock(&ipa_ctrl->lock);
 	/* Picking up the latest notified rate */
 	rate = (u32)atomic_read(&listener_data->rate);
+	if (rate == ipa_ctrl->cur_gpu_rate)
+		goto out;
 
+	/* Settle the last latched sample at the old TOP rate. */
 	for (i = 0; i < KBASE_IPA_CONTROL_MAX_SESSIONS; i++) {
 		struct kbase_ipa_control_session *session = &ipa_ctrl->sessions[i];
 
@@ -311,12 +326,11 @@ static void kbase_ipa_ctrl_rate_change_worker(struct work_struct *data)
 	}
 
 	ipa_ctrl->cur_gpu_rate = rate;
-	/* Update the timer for automatic sampling if active sessions
-	 * are present. Counters have already been manually sampled.
-	 */
+	/* Keep the automatic sampling period in sync with normalization. */
 	if (ipa_ctrl->num_active_sessions > 0)
 		kbase_reg_write32(kbdev, IPA_CONTROL_ENUM(TIMER), timer_value(rate));
 
+out:
 	spin_unlock(&ipa_ctrl->lock);
 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 }
@@ -816,7 +830,7 @@ int kbase_ipa_control_query(struct kbase_device *kbdev, const void *client, u64 
 	}
 
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
-	gpu_ready = kbdev->pm.backend.gpu_ready;
+	gpu_ready = kbdev->pm.backend.gpu_ready && !ipa_ctrl->sampling_paused;
 
 	for (i = 0; i < session->num_prfcnts; i++) {
 		struct kbase_ipa_control_prfcnt *prfcnt = &session->prfcnts[i];
@@ -877,6 +891,7 @@ void kbase_ipa_control_handle_gpu_power_off(struct kbase_device *kbdev)
 	spin_lock(&ipa_ctrl->lock);
 
 	/* First disable the automatic sampling through TIMER  */
+	ipa_ctrl->sampling_paused = true;
 	kbase_reg_write32(kbdev, IPA_CONTROL_ENUM(TIMER), 0);
 	ret = wait_status(kbdev, STATUS_TIMER_ENABLED);
 	if (ret) {
@@ -935,6 +950,7 @@ void kbase_ipa_control_handle_gpu_power_on(struct kbase_device *kbdev)
 	 * cycle if the timer has not been enabled first. Initialize all sessions.
 	 */
 	ret = session_gpu_start(kbdev, ipa_ctrl, NULL);
+	ipa_ctrl->sampling_paused = false;
 
 	spin_unlock(&ipa_ctrl->lock);
 }

@@ -1419,8 +1419,7 @@ struct kbase_ipa_control_prfcnt_block {
  *                       listener.
  * @num_active_sessions: Number of sessions opened by clients.
  * @cur_gpu_rate:        Current GPU top-level operating frequency, in Hz.
- * @rtm_listener_data:   Private data for allocating a GPU frequency change
- *                       listener.
+ * @sampling_paused:     Sampling stopped for power down, sleep or reset.
  * @protm_start:         Time (in ns) at which the GPU entered protected mode
  */
 struct kbase_ipa_control {
@@ -1430,6 +1429,7 @@ struct kbase_ipa_control {
 	void *rtm_listener_data;
 	size_t num_active_sessions;
 	u32 cur_gpu_rate;
+	bool sampling_paused;
 	u64 protm_start;
 };
 
