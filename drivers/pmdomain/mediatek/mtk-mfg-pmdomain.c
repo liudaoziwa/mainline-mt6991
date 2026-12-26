@@ -14,6 +14,7 @@
 #include <linux/mailbox_client.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -24,6 +25,7 @@
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/mediatek/mtk-mfg.h>
 #include <linux/units.h>
 
 #define GPR_LP_STATE		0x0028
@@ -573,6 +575,20 @@ static int mtk_mfg_commit_oppidx_locked(struct mtk_mfg *mfg,
 #define MTK_MFG_OPP_SYNC_MS	200
 #define MTK_MFG_OPP_RETRY_TICKS	10
 
+static BLOCKING_NOTIFIER_HEAD(mtk_mfg_opp_notifiers);
+
+int mtk_mfg_register_opp_notifier(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&mtk_mfg_opp_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(mtk_mfg_register_opp_notifier);
+
+void mtk_mfg_unregister_opp_notifier(struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&mtk_mfg_opp_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(mtk_mfg_unregister_opp_notifier);
+
 static bool mtk_mfg_opp_retry_due(struct mtk_mfg *mfg, u32 hw, u32 target)
 {
 	bool low = mfg->variant->stack_dvfs && hw + 1 == mfg->num_stack_opps;
@@ -631,6 +647,7 @@ static void mtk_mfg_opp_sync_work(struct work_struct *work)
 {
 	struct mtk_mfg *mfg = container_of(to_delayed_work(work),
 					   struct mtk_mfg, opp_sync_work);
+	bool notify = false;
 	int opp;
 
 	mutex_lock(&mfg->opp_lock);
@@ -643,12 +660,19 @@ static void mtk_mfg_opp_sync_work(struct work_struct *work)
 		if (mtk_mfg_sync_target(mfg, hw, &target) &&
 		    mtk_mfg_opp_retry_due(mfg, hw, target)) {
 			mfg->opp_error = mtk_mfg_commit_oppidx_locked(mfg, opp);
+			notify = mfg->variant->stack_dvfs;
 			if (!mfg->opp_error)
 				dev_dbg(&mfg->pdev->dev, "re-asserted OPP %d (hw=%u)\n",
 					opp, hw);
 		}
 	}
 	mutex_unlock(&mfg->opp_lock);
+
+	/* Clock consumers can sleep and re-enter CCF. Even a timeout may
+	 * have changed the hardware, so let them sample on either outcome.
+	 */
+	if (notify)
+		blocking_notifier_call_chain(&mtk_mfg_opp_notifiers, 0, mfg->clk_core_hw.clk);
 
 	schedule_delayed_work(&mfg->opp_sync_work,
 			      msecs_to_jiffies(MTK_MFG_OPP_SYNC_MS));

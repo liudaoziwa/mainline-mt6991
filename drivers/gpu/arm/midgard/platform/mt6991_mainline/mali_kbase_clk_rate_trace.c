@@ -23,6 +23,7 @@
 #include <backend/gpu/mali_kbase_clk_rate_trace_mgr.h>
 #include <linux/clk.h>
 #include <linux/mutex.h>
+#include <linux/soc/mediatek/mtk-mfg.h>
 #include <linux/units.h>
 #include <linux/workqueue.h>
 #include "mali_kbase_config_platform.h"
@@ -37,6 +38,7 @@ struct mt6991_clk_sync {
 	struct kbase_device *kbdev;
 	struct mutex lock; /* Serializes readback and publication across callers. */
 	struct delayed_work recheck;
+	struct notifier_block opp_nb;
 };
 
 static bool mt6991_active_rate(unsigned long rate)
@@ -127,16 +129,36 @@ static void mt6991_refresh_clks(struct kbase_device *kbdev, bool transition)
 		mod_delayed_work(system_wq, &sync->recheck, msecs_to_jiffies(4));
 }
 
+static int mt6991_opp_retried(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct mt6991_clk_sync *sync = container_of(nb, struct mt6991_clk_sync, opp_nb);
+
+	if (!clk_is_match(sync->kbdev->clocks[KBASE_CLOCK_DOMAIN_TOP], data))
+		return NOTIFY_DONE;
+
+	/* Unlike a wake, an MFG retry must respect RTM idle. The firmware
+	 * can publish the new pair after the mailbox reply.
+	 */
+	mt6991_read_clks(sync, false);
+	mod_delayed_work(system_wq, &sync->recheck, msecs_to_jiffies(4));
+	return NOTIFY_OK;
+}
+
 static int mt6991_clk_register(struct kbase_device *kbdev, void *handle,
 			       struct notifier_block *nb)
 {
 	struct kbase_clk_data *clk = container_of(nb, struct kbase_clk_data, clk_rate_change_nb);
 	struct mt6991_clk_sync *sync;
+	int ret;
 
-	if (clk->index != KBASE_CLOCK_DOMAIN_TOP)
-		return 0;
 	if (kbdev->nr_clocks != 2 || !kbdev->clocks[KBASE_CLOCK_DOMAIN_SHADER_CORES])
 		return -EINVAL;
+
+	/* Register once both clocks exist. TOP owns the subscription so it
+	 * is drained before either clock is freed during forward teardown.
+	 */
+	if (clk->index != KBASE_CLOCK_DOMAIN_SHADER_CORES)
+		return 0;
 
 	sync = kzalloc_obj(*sync);
 	if (!sync)
@@ -144,7 +166,13 @@ static int mt6991_clk_register(struct kbase_device *kbdev, void *handle,
 	sync->kbdev = kbdev;
 	mutex_init(&sync->lock);
 	INIT_DELAYED_WORK(&sync->recheck, mt6991_recheck_clks);
-	clk->plat_private = sync;
+	sync->opp_nb.notifier_call = mt6991_opp_retried;
+	ret = mtk_mfg_register_opp_notifier(&sync->opp_nb);
+	if (ret) {
+		kfree(sync);
+		return ret;
+	}
+	kbdev->pm.clk_rtm.clks[KBASE_CLOCK_DOMAIN_TOP]->plat_private = sync;
 	return 0;
 }
 
@@ -155,6 +183,7 @@ static void mt6991_clk_unregister(struct kbase_device *kbdev, void *handle,
 	struct mt6991_clk_sync *sync = clk->plat_private;
 
 	if (sync) {
+		mtk_mfg_unregister_opp_notifier(&sync->opp_nb);
 		cancel_delayed_work_sync(&sync->recheck);
 		kfree(sync);
 	}
