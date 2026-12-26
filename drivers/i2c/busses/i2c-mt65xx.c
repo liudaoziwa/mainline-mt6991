@@ -1636,6 +1636,10 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	}
 
 	if (use_fifo) {
+		/* A failed transfer has already reset the FIFO. */
+		if (ret)
+			return ret;
+
 		if (i2c->op == I2C_MASTER_RD) {
 			int n = msgs->len;
 			u8 *b = msgs->buf;
