@@ -26,6 +26,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/soc/mediatek/mtk-mfg.h>
+#include <linux/timekeeping.h>
 #include <linux/units.h>
 
 #define GPR_LP_STATE		0x0028
@@ -265,6 +266,18 @@ struct mtk_mfg_mbox {
 	void *rx_data;
 };
 
+struct mtk_mfg_retry {
+	u64 send_ns;
+	u64 end_ns;
+	u32 seq;
+	u32 request;
+	u32 target;
+	u32 before;
+	u32 after;
+	u32 freq_out;
+	int error;
+};
+
 struct mtk_mfg {
 	struct generic_pm_domain pd;
 	struct platform_device *pdev;
@@ -294,6 +307,9 @@ struct mtk_mfg {
 	struct delayed_work opp_sync_work;
 	unsigned int opp_sync_tries;
 	bool opp_sync_low;
+	/* Paired commits and retry diagnostics are protected by opp_lock. */
+	u64 dual_submit_ns;
+	struct mtk_mfg_retry last_retry;
 	/* Serialises synchronous gpufreq IPI transactions. */
 	struct mutex ipi_lock;
 };
@@ -467,6 +483,8 @@ static int mtk_mfg_send_ipi(struct mtk_mfg *mfg, struct mtk_mfg_ipi_msg *msg)
 	/* Drop any stale completion from a previous transaction. */
 	reinit_completion(&mfg->gf_mbox->rx_done);
 
+	if (msg->cmd == cpu_to_le32(CMD_DUAL_COMMIT))
+		mfg->dual_submit_ns = ktime_get_ns();
 	ret = mbox_send_message(mfg->gf_mbox->ch, msg);
 	if (ret < 0) {
 		mutex_unlock(&mfg->ipi_lock);
@@ -643,6 +661,21 @@ static bool mtk_mfg_sync_target(struct mtk_mfg *mfg, u32 hw, u32 *target)
 	return true;
 }
 
+static void mtk_mfg_record_retry(struct mtk_mfg *mfg, u32 hw, u32 target)
+{
+	struct mtk_mfg_retry *r = &mfg->last_retry;
+
+	r->send_ns = mfg->dual_submit_ns;
+	r->end_ns = ktime_get_ns();
+	r->after = readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX);
+	r->freq_out = readl(mfg->shared_mem + GF_REG_FREQ_OUT_GPU);
+	r->seq++;
+	r->request = mfg->requested_opp;
+	r->target = target;
+	r->before = hw;
+	r->error = mfg->opp_error;
+}
+
 static void mtk_mfg_opp_sync_work(struct work_struct *work)
 {
 	struct mtk_mfg *mfg = container_of(to_delayed_work(work),
@@ -661,6 +694,8 @@ static void mtk_mfg_opp_sync_work(struct work_struct *work)
 		    mtk_mfg_opp_retry_due(mfg, hw, target)) {
 			mfg->opp_error = mtk_mfg_commit_oppidx_locked(mfg, opp);
 			notify = mfg->variant->stack_dvfs;
+			if (notify)
+				mtk_mfg_record_retry(mfg, hw, target);
 			if (!mfg->opp_error)
 				dev_dbg(&mfg->pdev->dev, "re-asserted OPP %d (hw=%u)\n",
 					opp, hw);
@@ -755,23 +790,33 @@ static ssize_t gpu_limit_show(struct device *dev,
 	ssize_t ret;
 
 	mutex_lock(&mfg->opp_lock);
-	ret = sysfs_emit(buf,
-			  "ceiling=%d limiter=%d opp=%u freq_out=%u "
-			  "floor=%d floor_limiter=%d stack_opp=%u "
-			  "gpu_freq=%u stack_freq=%u stack_freq_out=%u "
-			  "requested_opp=%d commit_error=%d dvfs_domain=%s\n",
-			  (s32)readl(mfg->shared_mem + GF_REG_CUR_CEILING),
-			  (s32)readl(mfg->shared_mem + GF_REG_CUR_C_LIMITER),
-			  readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX),
-			  readl(mfg->shared_mem + GF_REG_FREQ_OUT_GPU),
-			  (s32)readl(mfg->shared_mem + GF_REG_OPP_CUR_FLOOR),
-			  (s32)readl(mfg->shared_mem + GF_REG_OPP_CUR_LIMITER_FLOOR),
-			  readl(mfg->shared_mem + GF_REG_STK_OPP_IDX),
-			  readl(mfg->shared_mem + GF_REG_FREQ_CUR_GPU),
-			  readl(mfg->shared_mem + GF_REG_FREQ_CUR_STK),
-			  readl(mfg->shared_mem + GF_REG_FREQ_OUT_STK),
-			  mfg->requested_opp, mfg->opp_error,
-			  mfg->variant->stack_dvfs ? "stack" : "gpu");
+	ret = sysfs_emit(buf, "ceiling=%d limiter=%d opp=%u freq_out=%u",
+			 (s32)readl(mfg->shared_mem + GF_REG_CUR_CEILING),
+			 (s32)readl(mfg->shared_mem + GF_REG_CUR_C_LIMITER),
+			 readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX),
+			 readl(mfg->shared_mem + GF_REG_FREQ_OUT_GPU));
+	ret += sysfs_emit_at(buf, ret, " floor=%d floor_limiter=%d stack_opp=%u",
+			     (s32)readl(mfg->shared_mem + GF_REG_OPP_CUR_FLOOR),
+			     (s32)readl(mfg->shared_mem + GF_REG_OPP_CUR_LIMITER_FLOOR),
+			     readl(mfg->shared_mem + GF_REG_STK_OPP_IDX));
+	ret += sysfs_emit_at(buf, ret, " gpu_freq=%u stack_freq=%u stack_freq_out=%u",
+			     readl(mfg->shared_mem + GF_REG_FREQ_CUR_GPU),
+			     readl(mfg->shared_mem + GF_REG_FREQ_CUR_STK),
+			     readl(mfg->shared_mem + GF_REG_FREQ_OUT_STK));
+	ret += sysfs_emit_at(buf, ret, " requested_opp=%d commit_error=%d dvfs_domain=%s",
+			     mfg->requested_opp, mfg->opp_error,
+			     mfg->variant->stack_dvfs ? "stack" : "gpu");
+	if (mfg->variant->stack_dvfs) {
+		const struct mtk_mfg_retry *r = &mfg->last_retry;
+
+		ret += sysfs_emit_at(buf, ret, " sync_seq=%u sync_send_ns=%llu sync_end_ns=%llu",
+				     r->seq, r->send_ns, r->end_ns);
+		ret += sysfs_emit_at(buf, ret, " sync_request=%u sync_target=%u sync_before=%u",
+				     r->request, r->target, r->before);
+		ret += sysfs_emit_at(buf, ret, " sync_after=%u sync_out=%u sync_error=%d",
+				     r->after, r->freq_out, r->error);
+	}
+	ret += sysfs_emit_at(buf, ret, "\n");
 	mutex_unlock(&mfg->opp_lock);
 
 	return ret;
