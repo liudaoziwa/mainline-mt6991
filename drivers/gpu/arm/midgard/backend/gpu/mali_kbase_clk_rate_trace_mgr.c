@@ -144,6 +144,7 @@ static int gpu_clk_data_init(struct kbase_device *kbdev, void *gpu_clk_handle, u
 	if (ret) {
 		dev_err(kbdev->dev, "Failed to register notifier for clock enumerated at index %u",
 			index);
+		clk_rtm->clks[index] = NULL;
 		kfree(clk_data);
 	}
 
@@ -195,10 +196,14 @@ int kbase_clk_rate_trace_manager_init(struct kbase_device *kbdev)
 
 error:
 	while (i--) {
-		clk_rtm->clk_rate_trace_ops->gpu_clk_notifier_unregister(
-			kbdev, clk_rtm->clks[i]->gpu_clk_handle,
-			&clk_rtm->clks[i]->clk_rate_change_nb);
-		kfree(clk_rtm->clks[i]);
+		struct kbase_clk_data *clk = clk_rtm->clks[i];
+
+		/* clk_rate_trace_ops is published only after all clocks succeed. */
+		if (callbacks->gpu_clk_notifier_unregister)
+			callbacks->gpu_clk_notifier_unregister(kbdev, clk->gpu_clk_handle,
+							       &clk->clk_rate_change_nb);
+		clk_rtm->clks[i] = NULL;
+		kfree(clk);
 	}
 
 	return ret;
@@ -236,6 +241,9 @@ void kbase_clk_rate_trace_manager_gpu_active(struct kbase_device *kbdev)
 
 	if (!clk_rtm->clk_rate_trace_ops)
 		return;
+
+	/* Refresh before replaying cached rates to the listeners. */
+	kbase_clk_rate_trace_manager_refresh(kbdev, true);
 
 	spin_lock_irqsave(&clk_rtm->lock, flags);
 

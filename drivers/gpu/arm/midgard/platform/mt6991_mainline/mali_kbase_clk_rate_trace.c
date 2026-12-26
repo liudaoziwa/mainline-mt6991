@@ -20,90 +20,150 @@
  */
 
 #include <mali_kbase.h>
-#include <mali_kbase_defs.h>
+#include <backend/gpu/mali_kbase_clk_rate_trace_mgr.h>
 #include <linux/clk.h>
+#include <linux/mutex.h>
+#include <linux/units.h>
+#include <linux/workqueue.h>
 #include "mali_kbase_config_platform.h"
 
-#if MALI_USE_CSF
-#include <asm/arch_timer.h>
-#endif
+/*
+ * Both MFG clocks are read-only, CLK_GET_RATE_NOCACHE views of GPUEB
+ * shared memory. CCF POST_RATE_CHANGE can report the pre-commit rate on
+ * a downshift and misses firmware-only changes altogether. Use a single
+ * source of notifications so a late CCF event cannot undo a readback.
+ */
+struct mt6991_clk_sync {
+	struct kbase_device *kbdev;
+	struct mutex lock; /* Serializes readback and publication across callers. */
+	struct delayed_work recheck;
+};
+
+static bool mt6991_active_rate(unsigned long rate)
+{
+	/* Allow meter variation around the 338..1612 MHz working table.
+	 * Never feed the gated 26 MHz reference or invalid data to IPA.
+	 */
+	return rate >= 200 * HZ_PER_MHZ && rate <= 2000 * HZ_PER_MHZ;
+}
 
 static void *enumerate_gpu_clk(struct kbase_device *kbdev, unsigned int index)
 {
-	if (index >= kbdev->nr_clocks)
-		return NULL;
-
-#if MALI_USE_CSF
-	if (of_machine_is_compatible("arm,juno"))
-		WARN_ON(kbdev->nr_clocks != 1);
-#endif
-
-	return kbdev->clocks[index];
+	return index < kbdev->nr_clocks ? kbdev->clocks[index] : NULL;
 }
 
 static unsigned long get_gpu_clk_rate(struct kbase_device *kbdev, void *gpu_clk_handle)
 {
-	CSTD_UNUSED(kbdev);
-#if MALI_USE_CSF
-	/* On Juno fpga platforms, the GPU clock rate is reported as 600 MHZ at
-	 * the boot time. Then after the first call to kbase_devfreq_target()
-	 * the clock rate is reported as 450 MHZ and the frequency does not
-	 * change after that. But the actual frequency at which GPU operates
-	 * is always 50 MHz, which is equal to the frequency of system counter
-	 * and HW counters also increment at the same rate.
-	 * DVFS, which is a client of kbase_ipa_control, needs normalization of
-	 * GPU_ACTIVE counter to calculate the time for which GPU has been busy.
-	 * So for the correct normalization need to return the system counter
-	 * frequency value.
-	 * This is a reasonable workaround as the frequency value remains same
-	 * throughout. It can be removed after GPUCORE-25693.
+	unsigned long rate = clk_get_rate(gpu_clk_handle);
+
+	/* Probe only: seed the timer with the lowest pair if still gated. */
+	return mt6991_active_rate(rate) ? rate : 338 * HZ_PER_MHZ;
+}
+
+static void mt6991_read_clks(struct mt6991_clk_sync *sync, bool transition)
+{
+	struct kbase_clk_rate_trace_manager *rtm = &sync->kbdev->pm.clk_rtm;
+	struct kbase_clk_data *top = rtm->clks[KBASE_CLOCK_DOMAIN_TOP];
+	struct kbase_clk_data *stack = rtm->clks[KBASE_CLOCK_DOMAIN_SHADER_CORES];
+	unsigned long rate, stack_rate, delta, flags;
+
+	mutex_lock(&sync->lock);
+	if (!transition) {
+		spin_lock_irqsave(&rtm->lock, flags);
+		if (rtm->gpu_idle) {
+			spin_unlock_irqrestore(&rtm->lock, flags);
+			goto out;
+		}
+		spin_unlock_irqrestore(&rtm->lock, flags);
+	}
+
+	/* clk_get_rate() may sleep. GPU_ACTIVE and the IPA timer use TOP.
+	 * Discard a pair if the stack OPP changed across the TOP read.
 	 */
-	if (of_machine_is_compatible("arm,juno"))
-		return arch_timer_get_cntfrq();
-#endif
+	stack_rate = clk_get_rate(stack->gpu_clk_handle);
+	if (!mt6991_active_rate(stack_rate))
+		goto out;
+	rate = clk_get_rate(top->gpu_clk_handle);
+	if (!mt6991_active_rate(rate) || stack_rate != clk_get_rate(stack->gpu_clk_handle))
+		goto out;
 
-	return clk_get_rate((struct clk *)gpu_clk_handle);
+	spin_lock_irqsave(&rtm->lock, flags);
+	/* Ignore up to 4% TOP jitter on periodic reads at the same OPP. */
+	delta = max(rate, top->clock_val) - min(rate, top->clock_val);
+	if (delta && (transition || stack_rate != stack->clock_val ||
+		      delta > top->clock_val / 25)) {
+		top->clock_val = rate;
+		if (!rtm->gpu_idle)
+			kbase_clk_rate_trace_manager_notify_all(rtm, top->index, rate);
+	}
+	if (stack_rate != stack->clock_val) {
+		stack->clock_val = stack_rate;
+		if (!rtm->gpu_idle)
+			kbase_clk_rate_trace_manager_notify_all(rtm, stack->index, stack_rate);
+	}
+	spin_unlock_irqrestore(&rtm->lock, flags);
+out:
+	mutex_unlock(&sync->lock);
 }
 
-static int gpu_clk_notifier_register(struct kbase_device *kbdev, void *gpu_clk_handle,
-				     struct notifier_block *nb)
+static void mt6991_recheck_clks(struct work_struct *work)
 {
-	CSTD_UNUSED(kbdev);
+	struct mt6991_clk_sync *sync = container_of(to_delayed_work(work),
+						    struct mt6991_clk_sync, recheck);
 
-	compiletime_assert(offsetof(struct clk_notifier_data, clk) ==
-				   offsetof(struct kbase_gpu_clk_notifier_data, gpu_clk_handle),
-			   "mismatch in the offset of clk member");
+	mt6991_read_clks(sync, false);
+}
 
-	compiletime_assert(
-		sizeof(((struct clk_notifier_data *)0)->clk) ==
-			sizeof(((struct kbase_gpu_clk_notifier_data *)0)->gpu_clk_handle),
-		"mismatch in the size of clk member");
+static void mt6991_refresh_clks(struct kbase_device *kbdev, bool transition)
+{
+	struct kbase_clk_data *top = kbdev->pm.clk_rtm.clks[KBASE_CLOCK_DOMAIN_TOP];
+	struct mt6991_clk_sync *sync = top->plat_private;
 
-#if MALI_USE_CSF
-	/* Frequency is fixed on Juno platforms */
-	if (of_machine_is_compatible("arm,juno"))
+	mt6991_read_clks(sync, transition);
+	/* Firmware can publish after the power/OPP acknowledgment. Request
+	 * one early recheck; devfreq covers later changes.
+	 */
+	if (transition)
+		mod_delayed_work(system_wq, &sync->recheck, msecs_to_jiffies(4));
+}
+
+static int mt6991_clk_register(struct kbase_device *kbdev, void *handle,
+			       struct notifier_block *nb)
+{
+	struct kbase_clk_data *clk = container_of(nb, struct kbase_clk_data, clk_rate_change_nb);
+	struct mt6991_clk_sync *sync;
+
+	if (clk->index != KBASE_CLOCK_DOMAIN_TOP)
 		return 0;
-#endif
+	if (kbdev->nr_clocks != 2 || !kbdev->clocks[KBASE_CLOCK_DOMAIN_SHADER_CORES])
+		return -EINVAL;
 
-	return clk_notifier_register((struct clk *)gpu_clk_handle, nb);
+	sync = kzalloc_obj(*sync);
+	if (!sync)
+		return -ENOMEM;
+	sync->kbdev = kbdev;
+	mutex_init(&sync->lock);
+	INIT_DELAYED_WORK(&sync->recheck, mt6991_recheck_clks);
+	clk->plat_private = sync;
+	return 0;
 }
 
-static void gpu_clk_notifier_unregister(struct kbase_device *kbdev, void *gpu_clk_handle,
-					struct notifier_block *nb)
+static void mt6991_clk_unregister(struct kbase_device *kbdev, void *handle,
+				  struct notifier_block *nb)
 {
-	CSTD_UNUSED(kbdev);
+	struct kbase_clk_data *clk = container_of(nb, struct kbase_clk_data, clk_rate_change_nb);
+	struct mt6991_clk_sync *sync = clk->plat_private;
 
-#if MALI_USE_CSF
-	if (of_machine_is_compatible("arm,juno"))
-		return;
-#endif
-
-	clk_notifier_unregister((struct clk *)gpu_clk_handle, nb);
+	if (sync) {
+		cancel_delayed_work_sync(&sync->recheck);
+		kfree(sync);
+	}
 }
 
 struct kbase_clk_rate_trace_op_conf clk_rate_trace_ops = {
 	.get_gpu_clk_rate = get_gpu_clk_rate,
 	.enumerate_gpu_clk = enumerate_gpu_clk,
-	.gpu_clk_notifier_register = gpu_clk_notifier_register,
-	.gpu_clk_notifier_unregister = gpu_clk_notifier_unregister,
+	.refresh_gpu_clks = mt6991_refresh_clks,
+	.gpu_clk_notifier_register = mt6991_clk_register,
+	.gpu_clk_notifier_unregister = mt6991_clk_unregister,
 };

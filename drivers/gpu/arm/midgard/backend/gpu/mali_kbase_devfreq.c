@@ -21,6 +21,7 @@
 
 #include <mali_kbase.h>
 #include <tl/mali_kbase_tracepoints.h>
+#include <backend/gpu/mali_kbase_clk_rate_trace_mgr.h>
 #include <backend/gpu/mali_kbase_pm_internal.h>
 
 #include <linux/of.h>
@@ -153,6 +154,8 @@ static int kbase_devfreq_target(struct device *dev, unsigned long *target_freq, 
 	 * Only update if there is a change of frequency
 	 */
 	if (kbdev->current_nominal_freq == nominal_freq) {
+		/* GPUEB may have changed the applied rate independently. */
+		kbase_clk_rate_trace_manager_refresh(kbdev, false);
 		*target_freq = nominal_freq;
 		return 0;
 	}
@@ -165,6 +168,8 @@ static int kbase_devfreq_target(struct device *dev, unsigned long *target_freq, 
 	 */
 	if (dev->pm_domain) {
 		err = dev_pm_opp_set_rate(dev, nominal_freq);
+		/* A CCF notification can precede the actual domain transition. */
+		kbase_clk_rate_trace_manager_refresh(kbdev, true);
 		if (err) {
 			dev_err(dev, "Failed to set OPP %lu (%d)\n",
 				nominal_freq, err);

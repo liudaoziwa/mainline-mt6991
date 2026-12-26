@@ -67,6 +67,14 @@ int kbase_clk_rate_trace_manager_init(struct kbase_device *kbdev);
  */
 void kbase_clk_rate_trace_manager_term(struct kbase_device *kbdev);
 
+static inline void kbase_clk_rate_trace_manager_refresh(struct kbase_device *kbdev, bool transition)
+{
+	const struct kbase_clk_rate_trace_op_conf *ops = kbdev->pm.clk_rtm.clk_rate_trace_ops;
+
+	if (ops && ops->refresh_gpu_clks)
+		ops->refresh_gpu_clks(kbdev, transition);
+}
+
 /**
  * kbase_clk_rate_trace_manager_gpu_active - Inform GPU clock rate trace
  *                                           manager of GPU becoming active.

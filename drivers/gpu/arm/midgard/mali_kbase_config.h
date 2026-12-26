@@ -393,6 +393,16 @@ struct kbase_clk_rate_trace_op_conf {
 	unsigned long (*get_gpu_clk_rate)(struct kbase_device *kbdev, void *gpu_clk_handle);
 
 	/**
+	 * @refresh_gpu_clks: Optional readback for firmware-managed clocks.
+	 * @kbdev: GPU device
+	 * @transition: GPU activation or a new OPP request, as opposed to
+	 *              a periodic check of an unchanged target.
+	 *
+	 * Called in sleepable context, without the rate trace lock.
+	 */
+	void (*refresh_gpu_clks)(struct kbase_device *kbdev, bool transition);
+
+	/**
 	 * @gpu_clk_notifier_register: Register a clock rate change notifier.
 	 * @kbdev          - kbase_device pointer
 	 * @gpu_clk_handle - Handle unique to the enumerated GPU clock
