@@ -291,6 +291,7 @@ struct mtk_mfg {
 	/* Re-asserts the OPP after the GPUEB drops it while idle. */
 	struct delayed_work opp_sync_work;
 	unsigned int opp_sync_tries;
+	bool opp_sync_low;
 	/* Serialises synchronous gpufreq IPI transactions. */
 	struct mutex ipi_lock;
 };
@@ -568,14 +569,63 @@ static int mtk_mfg_commit_oppidx_locked(struct mtk_mfg *mfg,
 	return mtk_mfg_send_ipi(mfg, &msg);
 }
 
-/*
- * The GPUEB keeps its own idle state: an OPP commit issued while the GPU is
- * idle can be dropped, leaving the hardware at the lowest OPP even though
- * devfreq still asks for a higher one.  Re-assert the requested level until
- * the firmware reports the same index.  Commits only happen while the two
- * differ, so a steady state costs two MMIO reads per tick.
- */
+/* GPUEB may discard a commit across an idle transition. */
 #define MTK_MFG_OPP_SYNC_MS	200
+#define MTK_MFG_OPP_RETRY_TICKS	10
+
+static bool mtk_mfg_opp_retry_due(struct mtk_mfg *mfg, u32 hw, u32 target)
+{
+	bool low = mfg->variant->stack_dvfs && hw + 1 == mfg->num_stack_opps;
+	unsigned int tries;
+
+	if (hw == target) {
+		mfg->opp_sync_tries = 0;
+		mfg->opp_sync_low = false;
+		return false;
+	}
+
+	/* A fall to the lowest active pair is a new mismatch, even if a
+	 * different level was already backing off. Allow one early retry
+	 * if firmware acknowledged but dropped the first request.
+	 */
+	if (low && !mfg->opp_sync_low)
+		mfg->opp_sync_tries = 0;
+	mfg->opp_sync_low = low;
+	tries = mfg->opp_sync_tries++;
+	return !(tries % MTK_MFG_OPP_RETRY_TICKS) || (low && tries == 1 && !mfg->opp_error);
+}
+
+static bool mtk_mfg_sync_target(struct mtk_mfg *mfg, u32 hw, u32 *target)
+{
+	u32 ceiling, floor, stack;
+
+	*target = mfg->requested_opp;
+	if (!mfg->variant->stack_dvfs)
+		return true;
+
+	/* MT6991 uses paired indices, with zero the fastest. Ignore gated
+	 * clocks and inconsistent shared memory during firmware transitions.
+	 * Limits only affect the comparison; GPUEB applies the current limits
+	 * to the original request, including when a limit changes mid-IPI.
+	 */
+	ceiling = readl(mfg->shared_mem + GF_REG_OPP_CUR_CEIL);
+	floor = readl(mfg->shared_mem + GF_REG_OPP_CUR_FLOOR);
+	stack = readl(mfg->shared_mem + GF_REG_FREQ_CUR_STK);
+	if (stack == 26000) {
+		/* Clock gated: re-arm on wake without sending an idle IPI. */
+		mfg->opp_sync_tries = 0;
+		mfg->opp_sync_low = false;
+		return false;
+	}
+	if (ceiling > floor || floor >= mfg->num_stack_opps || hw >= mfg->num_stack_opps ||
+	    hw != readl(mfg->shared_mem + GF_REG_STK_OPP_IDX) ||
+	    stack != mfg->stack_opps[hw].freq / HZ_PER_KHZ ||
+	    hw != readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX))
+		return false;
+
+	*target = clamp(*target, ceiling, floor);
+	return true;
+}
 
 static void mtk_mfg_opp_sync_work(struct work_struct *work)
 {
@@ -588,22 +638,14 @@ static void mtk_mfg_opp_sync_work(struct work_struct *work)
 	if (mfg->pd.status == GENPD_STATE_ON && opp >= 0 &&
 	    opp < mfg->num_gpu_opps) {
 		u32 hw = readl(mfg->shared_mem + GF_REG_GPU_OPP_IDX);
+		u32 target;
 
-		if (hw == (u32)opp) {
-			mfg->opp_sync_tries = 0;
-		} else {
-			/* Try immediately, then once every 10 ticks (2 s) so a
-			 * clamped or dropped level is still re-asserted later
-			 * without hammering the firmware. */
-			if ((mfg->opp_sync_tries % 10) == 0) {
-				mfg->opp_error =
-					mtk_mfg_commit_oppidx_locked(mfg, opp);
-				if (!mfg->opp_error)
-					dev_dbg(&mfg->pdev->dev,
-						"re-asserted OPP %d (hw=%u)\n",
-						opp, hw);
-			}
-			mfg->opp_sync_tries++;
+		if (mtk_mfg_sync_target(mfg, hw, &target) &&
+		    mtk_mfg_opp_retry_due(mfg, hw, target)) {
+			mfg->opp_error = mtk_mfg_commit_oppidx_locked(mfg, opp);
+			if (!mfg->opp_error)
+				dev_dbg(&mfg->pdev->dev, "re-asserted OPP %d (hw=%u)\n",
+					opp, hw);
 		}
 	}
 	mutex_unlock(&mfg->opp_lock);
@@ -626,6 +668,7 @@ static int mtk_mfg_set_oppidx(struct mtk_mfg *mfg, unsigned int opp_idx)
 	if (!ret) {
 		mfg->requested_opp = opp_idx;
 		mfg->opp_sync_tries = 0;
+		mfg->opp_sync_low = false;
 	}
 	mutex_unlock(&mfg->opp_lock);
 	if (ret) {
@@ -1277,9 +1320,6 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 		goto err_free_mbox;
 	}
 
-	schedule_delayed_work(&mfg->opp_sync_work,
-			      msecs_to_jiffies(MTK_MFG_OPP_SYNC_MS));
-
 	ret = mtk_mfg_init_shared_mem(mfg);
 	if (ret) {
 		dev_err_probe(dev, ret, "Couldn't initialize EB shared memory\n");
@@ -1319,6 +1359,9 @@ static int mtk_mfg_probe(struct platform_device *pdev)
 		dev_err_probe(dev, ret, "Failed to add pmdomain provider\n");
 		goto err_power_off;
 	}
+
+	schedule_delayed_work(&mfg->opp_sync_work,
+			      msecs_to_jiffies(MTK_MFG_OPP_SYNC_MS));
 
 	return 0;
 
